@@ -5,10 +5,42 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import java.io.File
 
 object MediaStoreExporter {
+    fun publishWavToTree(context: Context, treeUri: Uri, sourceWav: File): Uri? {
+        if (!sourceWav.exists() || sourceWav.length() <= 44L) return null
+        val resolver = context.contentResolver
+        return runCatching {
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            val docUri = DocumentsContract.createDocument(
+                resolver,
+                parentDocUri,
+                "audio/wav",
+                sourceWav.name
+            ) ?: return null
+
+            val written = try {
+                val out = resolver.openOutputStream(docUri)
+                if (out == null) {
+                    runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+                    return null
+                }
+                out.use { stream ->
+                    sourceWav.inputStream().buffered(64 * 1024).use { it.copyTo(stream) }
+                }
+                true
+            } catch (_: Exception) {
+                runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+                false
+            }
+            if (written) docUri else null
+        }.getOrNull()
+    }
+
     fun publishWav(context: Context, sourceWav: File, relativeSubDir: String = "VoxSplit"): Uri? {
         if (!sourceWav.exists() || sourceWav.length() <= 44L) return null
 

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -21,18 +22,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class PreviewSlot { NONE, STEM_16B, MASTER_24B }
-
 class MainActivity : ComponentActivity() {
-    private val previewPlayer = AudioPreviewPlayer()
-    private var activePreviewSlot by mutableStateOf(PreviewSlot.NONE)
-    private var activePreviewSessionId by mutableStateOf(0L)
-    private var isPreviewPreparing by mutableStateOf(false)
-
     private var selectedAudioUri by mutableStateOf<Uri?>(null)
     private var selectedAudioName by mutableStateOf<String?>(null)
+    private var selectedOutputTreeUri by mutableStateOf<String?>(null)
+    private var selectedOutputLabel by mutableStateOf<String?>(null)
     private var selectedModelPath by mutableStateOf<String?>(null)
     private var selectedModelName by mutableStateOf<String?>(null)
+    private var pendingStartAfterFolderPick = false
     private var showAbout by mutableStateOf(false)
     private var uiState by mutableStateOf(AcapellaUiState())
 
@@ -52,6 +49,28 @@ class MainActivity : ComponentActivity() {
             selectedAudioName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "audio"
         }
 
+    private val folderPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri == null) {
+                pendingStartAfterFolderPick = false
+                return@registerForActivityResult
+            }
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            selectedOutputTreeUri = uri.toString()
+            selectedOutputLabel = formatTreeLabel(uri)
+            persistState(uiState)
+
+            if (pendingStartAfterFolderPick) {
+                pendingStartAfterFolderPick = false
+                launchExtractionService()
+            }
+        }
+
     private val modelPickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null) return@registerForActivityResult
@@ -67,6 +86,8 @@ class MainActivity : ComponentActivity() {
         val saved = AppPrefs.load(this, topo.recommendedIntraThreads, 8)
         selectedModelPath = saved.modelPath?.takeIf { File(it).exists() }
         selectedModelName = if (selectedModelPath != null) saved.modelDisplayName else null
+        selectedOutputTreeUri = saved.outputTreeUri
+        selectedOutputLabel = saved.outputTreeLabel
 
         if (selectedModelPath == null) {
             lifecycleScope.launch {
@@ -84,12 +105,11 @@ class MainActivity : ComponentActivity() {
         uiState = AcapellaUiState(
             prismMode = saved.prismMode,
             hp80Hz = saved.hp80Hz,
-            export24b = saved.export24b,
             intraThreads = saved.intraThreads,
             chunkSec = saved.chunkSec,
             cpuSummary = "${topo.fastCores}/${topo.totalCores}C",
             thermalLabel = thermal.label,
-            statusText = "PRET (${saved.intraThreads}T / ${saved.chunkSec}S / FP16)"
+            statusText = "PRET (${saved.intraThreads}T / ${saved.chunkSec}S / XNNPACK)"
         )
 
         setContent {
@@ -107,14 +127,12 @@ class MainActivity : ComponentActivity() {
                 progressPct = runState.progressPct,
                 thermalLabel = runState.liveThermalLabel ?: uiState.thermalLabel,
                 selectedAudioName = selectedAudioName ?: runState.activeAudioName,
+                selectedOutputLabel = selectedOutputLabel,
                 selectedModelName = selectedModelName,
                 detectedBpm = runState.detectedBpm,
                 detectedKey = runState.detectedKey,
                 sourceFormatLabel = runState.sourceFormatLabel,
-                lastOutputPath = runState.lastOutputPath,
-                lastMaster24Path = runState.lastMaster24Path,
-                activePreviewSlot = activePreviewSlot,
-                isPreviewPreparing = isPreviewPreparing,
+                lastOutputName = runState.lastOutputName,
                 statusText = if (showServiceStatus) {
                     runState.statusText
                 } else {
@@ -131,58 +149,66 @@ class MainActivity : ComponentActivity() {
                     state = merged,
                     onOpenAbout = { showAbout = true },
                     onPickAudio = { audioPickerLauncher.launch(arrayOf("audio/*")) },
-                onPickModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
-                onSelectThreads = { threads ->
-                    persistState(uiState.copy(intraThreads = threads.coerceIn(2, 6)))
-                },
-                onSelectChunkSec = { sec ->
-                    persistState(uiState.copy(chunkSec = sec.coerceIn(6, 10)))
-                },
-                onToggleHp80Hz = {
-                    persistState(uiState.copy(hp80Hz = !uiState.hp80Hz))
-                },
-                onToggleExport24b = {
-                    persistState(uiState.copy(export24b = !uiState.export24b))
-                },
-                onTogglePrismMode = {
-                    persistState(uiState.copy(prismMode = !uiState.prismMode))
-                },
-                onTogglePreview16b = { togglePreviewSlot(PreviewSlot.STEM_16B, runState.lastOutputPath) },
-                onTogglePreview24b = { togglePreviewSlot(PreviewSlot.MASTER_24B, runState.lastMaster24Path) },
-                onShare = {
-                    val share24 = activePreviewSlot == PreviewSlot.MASTER_24B && runState.lastMaster24Path != null
-                    if (share24) {
-                        shareWav(runState.lastUri24, runState.lastMaster24Path)
-                    } else {
-                        shareWav(runState.lastUri16, runState.lastOutputPath)
+                    onPickOutputFolder = {
+                        pendingStartAfterFolderPick = false
+                        folderPickerLauncher.launch(null)
+                    },
+                    onPickModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
+                    onSelectThreads = { threads ->
+                        persistState(uiState.copy(intraThreads = threads.coerceIn(2, 6)))
+                    },
+                    onSelectChunkSec = { sec ->
+                        persistState(uiState.copy(chunkSec = sec.coerceIn(6, 10)))
+                    },
+                    onToggleHp80Hz = {
+                        persistState(uiState.copy(hp80Hz = !uiState.hp80Hz))
+                    },
+                    onTogglePrismMode = {
+                        persistState(uiState.copy(prismMode = !uiState.prismMode))
+                    },
+                    onShare = { shareWav(runState.lastOutputUri) },
+                    onStopSplit = {
+                        val stopIntent = Intent(this, AcapellaForegroundService::class.java).apply {
+                            action = AcapellaForegroundService.ACTION_STOP
+                        }
+                        startService(stopIntent)
+                    },
+                    onStartSplit = {
+                        if (runState.isRunning || runState.isCancelling) return@AcapellaScreen
+                        if (selectedAudioUri == null) {
+                            ServiceStatusBus.setError("CHOISIR UN FICHIER AUDIO D'ABORD")
+                            return@AcapellaScreen
+                        }
+                        if (selectedOutputTreeUri.isNullOrBlank()) {
+                            pendingStartAfterFolderPick = true
+                            folderPickerLauncher.launch(null)
+                            return@AcapellaScreen
+                        }
+                        launchExtractionService()
                     }
-                },
-                onStopSplit = {
-                    val stopIntent = Intent(this, AcapellaForegroundService::class.java).apply {
-                        action = AcapellaForegroundService.ACTION_STOP
-                    }
-                    startService(stopIntent)
-                },
-                onStartSplit = {
-                    if (runState.isRunning || runState.isCancelling) return@AcapellaScreen
-                    previewPlayer.stop()
-                    activePreviewSlot = PreviewSlot.NONE
-                    isPreviewPreparing = false
-                    val intent = Intent(this, AcapellaForegroundService::class.java).apply {
-                        putExtra(AcapellaForegroundService.EXTRA_INTRA_THREADS, uiState.intraThreads)
-                        putExtra(AcapellaForegroundService.EXTRA_CHUNK_SEC, uiState.chunkSec)
-                        putExtra(AcapellaForegroundService.EXTRA_EXPORT_24B, uiState.export24b)
-                        putExtra(AcapellaForegroundService.EXTRA_HP_80HZ, uiState.hp80Hz)
-                        selectedModelPath?.let { putExtra(AcapellaForegroundService.EXTRA_MODEL_PATH, it) }
-                        selectedAudioUri?.let { putExtra(AcapellaForegroundService.EXTRA_INPUT_URI, it.toString()) }
-                        selectedAudioName?.let { putExtra(AcapellaForegroundService.EXTRA_AUDIO_NAME, it) }
-                    }
-                    ContextCompat.startForegroundService(this, intent)
-                }
-            )
+                )
             }
         }
     }
+
+    private fun launchExtractionService() {
+        val intent = Intent(this, AcapellaForegroundService::class.java).apply {
+            putExtra(AcapellaForegroundService.EXTRA_INTRA_THREADS, uiState.intraThreads)
+            putExtra(AcapellaForegroundService.EXTRA_CHUNK_SEC, uiState.chunkSec)
+            putExtra(AcapellaForegroundService.EXTRA_HP_80HZ, uiState.hp80Hz)
+            selectedModelPath?.let { putExtra(AcapellaForegroundService.EXTRA_MODEL_PATH, it) }
+            selectedAudioUri?.let { putExtra(AcapellaForegroundService.EXTRA_INPUT_URI, it.toString()) }
+            selectedAudioName?.let { putExtra(AcapellaForegroundService.EXTRA_AUDIO_NAME, it) }
+            selectedOutputTreeUri?.let { putExtra(AcapellaForegroundService.EXTRA_OUTPUT_TREE_URI, it) }
+            selectedOutputLabel?.let { putExtra(AcapellaForegroundService.EXTRA_OUTPUT_TREE_LABEL, it) }
+        }
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun formatTreeLabel(uri: Uri): String = runCatching {
+        val docId = DocumentsContract.getTreeDocumentId(uri)
+        docId.substringAfter(':').ifBlank { docId }
+    }.getOrDefault(uri.lastPathSegment ?: "DOSSIER CHOISI")
 
     private fun persistState(next: AcapellaUiState) {
         uiState = next
@@ -190,11 +216,12 @@ class MainActivity : ComponentActivity() {
             context = this,
             prismMode = next.prismMode,
             hp80Hz = next.hp80Hz,
-            export24b = next.export24b,
             intraThreads = next.intraThreads,
             chunkSec = next.chunkSec,
             modelPath = selectedModelPath,
-            modelDisplayName = selectedModelName
+            modelDisplayName = selectedModelName,
+            outputTreeUri = selectedOutputTreeUri,
+            outputTreeLabel = selectedOutputLabel
         )
     }
 
@@ -262,73 +289,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun togglePreviewSlot(slot: PreviewSlot, path: String?) {
-        if (path.isNullOrBlank() || isPreviewPreparing) return
-        if (activePreviewSlot == slot && previewPlayer.isPlaying(activePreviewSessionId)) {
-            previewPlayer.stop()
-            activePreviewSlot = PreviewSlot.NONE
-            activePreviewSessionId = 0L
-            return
+    private fun shareWav(uri: Uri?) {
+        val targetUri = uri ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "audio/wav"
+            putExtra(Intent.EXTRA_STREAM, targetUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        isPreviewPreparing = true
-        previewPlayer.stop()
-        activePreviewSlot = slot
-        activePreviewSessionId = 0L
-        val startedId = previewPlayer.playAsync(
-            path = path,
-            onPrepared = { sid ->
-                runOnUiThread { if (sid == activePreviewSessionId) isPreviewPreparing = false }
-            },
-            onStateChange = { sid, playing ->
-                runOnUiThread {
-                    if (sid == activePreviewSessionId && !playing) {
-                        isPreviewPreparing = false
-                        activePreviewSlot = PreviewSlot.NONE
-                        activePreviewSessionId = 0L
-                    }
-                }
-            }
-        )
-        activePreviewSessionId = startedId
-        if (startedId == 0L) {
-            isPreviewPreparing = false
-            activePreviewSlot = PreviewSlot.NONE
+        runCatching {
+            startActivity(Intent.createChooser(shareIntent, "Partager l'acapella"))
+        }.onFailure {
+            ServiceStatusBus.setError("PARTAGE INDISPONIBLE")
         }
-    }
-
-    private fun shareWav(uri: Uri?, fallbackPath: String?) {
-        lifecycleScope.launch {
-            val targetUri = uri ?: withContext(Dispatchers.IO) {
-                fallbackPath
-                    ?.let { File(it) }
-                    ?.takeIf { it.exists() }
-                    ?.let { MediaStoreExporter.publishWav(this@MainActivity, it) }
-            } ?: return@launch
-
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "audio/wav"
-                putExtra(Intent.EXTRA_STREAM, targetUri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            runCatching {
-                startActivity(Intent.createChooser(shareIntent, "Partager l'acapella"))
-            }.onFailure {
-                ServiceStatusBus.setError("PARTAGE INDISPONIBLE")
-            }
-        }
-    }
-
-    override fun onPause() {
-        previewPlayer.stop()
-        activePreviewSlot = PreviewSlot.NONE
-        isPreviewPreparing = false
-        super.onPause()
-    }
-
-    override fun onDestroy() {
-        previewPlayer.stop()
-        activePreviewSlot = PreviewSlot.NONE
-        isPreviewPreparing = false
-        super.onDestroy()
     }
 }

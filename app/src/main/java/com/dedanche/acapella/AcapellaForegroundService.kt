@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.IBinder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +17,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 class AcapellaForegroundService : Service() {
     private val serviceJob = SupervisorJob()
@@ -58,27 +60,25 @@ class AcapellaForegroundService : Service() {
         val intraThreads = intent?.getIntExtra(EXTRA_INTRA_THREADS, topo.recommendedIntraThreads)
             ?.coerceIn(2, 6) ?: topo.recommendedIntraThreads
         val chunkSec = intent?.getIntExtra(EXTRA_CHUNK_SEC, 8)?.coerceIn(6, 10) ?: 8
-        val export24b = intent?.getBooleanExtra(EXTRA_EXPORT_24B, false) ?: false
         val hp80Hz = intent?.getBooleanExtra(EXTRA_HP_80HZ, true) ?: true
         val modelPathExtra = intent?.getStringExtra(EXTRA_MODEL_PATH).orEmpty()
         val inputUriStr = intent?.getStringExtra(EXTRA_INPUT_URI).orEmpty()
         val audioName = intent?.getStringExtra(EXTRA_AUDIO_NAME)
+        val outputTreeUriStr = intent?.getStringExtra(EXTRA_OUTPUT_TREE_URI).orEmpty()
+        val outputTreeLabel = intent?.getStringExtra(EXTRA_OUTPUT_TREE_LABEL).orEmpty()
 
         val startMsg = "DÉMARRAGE (${intraThreads}T / ${chunkSec}S / ${thermal.label})…"
         startForegroundWithType(buildNotification(startMsg, 0, indeterminate = true))
         ServiceStatusBus.setStarting(startMsg, audioName = audioName, thermalLabel = thermal.label)
 
         activeJob = serviceScope.launch {
-            val outputDir = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), "VoxSplit").apply { mkdirs() }
-            cleanupOrphanTemps(outputDir)
-            val pendingTemps = mutableListOf<File>()
-            var promotedOut16: File? = null
-            var publishedUri16: Uri? = null
+            val workDir = File(cacheDir, "voxsplit_tmp").apply { mkdirs() }
+            cleanupOrphanTemps(workDir)
+            var tempWav: File? = null
 
             try {
-                val safeBaseName = "voxsplit_${System.currentTimeMillis()}"
-                val estimatedBytes = if (export24b) 250L * 1024 * 1024 else 140L * 1024 * 1024
-                if (!DiskSpaceGuard.hasEnoughBytes(outputDir, estimatedBytes)) {
+                val estimatedBytes = 160L * 1024 * 1024
+                if (!DiskSpaceGuard.hasEnoughBytes(workDir, estimatedBytes)) {
                     ServiceStatusBus.setError("ESPACE DISQUE INSUFFISANT")
                     return@launch
                 }
@@ -117,7 +117,7 @@ class AcapellaForegroundService : Service() {
                     }
                 )
                 if (cancelRequested.get()) {
-                    ServiceStatusBus.setCancelled(promotedOut16, publishedUri16)
+                    ServiceStatusBus.setCancelled()
                     return@launch
                 }
                 if (decoded == null) {
@@ -125,9 +125,9 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
-                // Analyze BPM & Key on the central 30 s of the full decoded mix (much more accurate than vocals alone)
-                val totalDecoded = kotlin.math.min(decoded.left.size, decoded.right.size)
-                val windowLen = kotlin.math.min(totalDecoded, decoded.sampleRate * 30)
+                // Analyze BPM & Key on central 30 s of the full decoded mix
+                val totalDecoded = min(decoded.left.size, decoded.right.size)
+                val windowLen = min(totalDecoded, decoded.sampleRate * 30)
                 val startOffset = ((totalDecoded - windowLen) / 2).coerceAtLeast(0)
                 val monoMix = FloatArray(windowLen) { i ->
                     0.5f * (decoded.left[startOffset + i] + decoded.right[startOffset + i])
@@ -152,7 +152,7 @@ class AcapellaForegroundService : Service() {
                     }
                 )
                 if (cancelRequested.get()) {
-                    ServiceStatusBus.setCancelled(promotedOut16, publishedUri16)
+                    ServiceStatusBus.setCancelled()
                     return@launch
                 }
                 if (separated == null) {
@@ -160,29 +160,26 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
+                // Always export at the EXACT original format (sample rate & bit depth), no conversion
                 val targetSampleRate = decoded.sourceSampleRate.coerceIn(8000, 192000)
                 val primaryBits = if (decoded.sourceBitDepth >= 24) 24 else 16
-                val exportExtra24 = export24b && primaryBits == 16
                 val khzTag = if (targetSampleRate % 1000 == 0) {
                     "${targetSampleRate / 1000}k"
                 } else {
-                    String.format(java.util.Locale.US, "%.1fk", targetSampleRate / 1000.0)
+                    String.format(Locale.US, "%.1fk", targetSampleRate / 1000.0)
                 }
 
-                val bpmTag = if (detectedBpm > 0f) "_${kotlin.math.round(detectedBpm).toInt()}bpm" else ""
+                val safeBase = sanitizeBaseName(audioName)
+                val bpmTag = if (detectedBpm > 0f) "_${detectedBpm.roundToInt()}bpm" else ""
                 val keyTag = if (detectedKey.isNotBlank() && detectedKey != "N/A") {
                     "_" + detectedKey.replace("#", "s")
                 } else {
                     ""
                 }
-                val filePrefix = "${safeBaseName}${bpmTag}${keyTag}"
-                val tmpPrimary = File(outputDir, "${filePrefix}_vocals_${primaryBits}b${khzTag}.wav.tmp")
-                val outPrimary = File(outputDir, "${filePrefix}_vocals_${primaryBits}b${khzTag}.wav")
-                pendingTemps += tmpPrimary
-
-                val tmp24 = if (exportExtra24) File(outputDir, "${filePrefix}_vocals_24b${khzTag}.wav.tmp") else null
-                val target24 = if (exportExtra24) File(outputDir, "${filePrefix}_vocals_24b${khzTag}.wav") else null
-                if (tmp24 != null) pendingTemps += tmp24
+                val finalName = "${safeBase}${bpmTag}${keyTag}_vocals_${primaryBits}b${khzTag}.wav"
+                val tmpFile = File(workDir, "$finalName.tmp")
+                val stagedFile = File(workDir, finalName)
+                tempWav = tmpFile
 
                 ServiceStatusBus.setProgress(95, "EXPORT ${decoded.sourceFormatLabel}…")
                 updateNotification("EXPORT ${decoded.sourceFormatLabel}…", 95, indeterminate = true)
@@ -194,50 +191,57 @@ class AcapellaForegroundService : Service() {
                     targetSampleRate = targetSampleRate,
                     primaryBits = primaryBits,
                     hp80Hz = hp80Hz,
-                    outPathPrimary = tmpPrimary.absolutePath,
-                    outPathSecondary24 = tmp24?.absolutePath
+                    outPathPrimary = tmpFile.absolutePath,
+                    outPathSecondary24 = null
                 )
-                if (!exported) {
+                if (!exported || tmpFile.length() <= 44L) {
                     ServiceStatusBus.setError("ÉCHEC EXPORT WAV")
                     return@launch
                 }
 
-                if (promoteAtomic(tmpPrimary, outPrimary)) {
-                    pendingTemps.remove(tmpPrimary)
-                    promotedOut16 = outPrimary
-                    publishedUri16 = MediaStoreExporter.publishWav(this@AcapellaForegroundService, outPrimary)
+                if (stagedFile.exists()) stagedFile.delete()
+                if (!tmpFile.renameTo(stagedFile)) {
+                    tmpFile.copyTo(stagedFile, overwrite = true)
+                    tmpFile.delete()
                 }
+                tempWav = stagedFile
 
-                var out24: File? = null
-                var uri24: Uri? = null
-                if (tmp24 != null && target24 != null && promoteAtomic(tmp24, target24)) {
-                    pendingTemps.remove(tmp24)
-                    out24 = target24
-                    uri24 = MediaStoreExporter.publishWav(this@AcapellaForegroundService, target24)
-                }
-
-                if (promotedOut16 != null) {
-                    ServiceStatusBus.setCompleted(
-                        outputFile = promotedOut16,
-                        uri16 = publishedUri16,
-                        master24File = out24,
-                        uri24 = uri24,
-                        bpm = detectedBpm,
-                        key = detectedKey
+                val savedUri: Uri?
+                val savedLabel: String
+                if (outputTreeUriStr.isNotBlank()) {
+                    savedUri = MediaStoreExporter.publishWavToTree(
+                        context = this@AcapellaForegroundService,
+                        treeUri = Uri.parse(outputTreeUriStr),
+                        sourceWav = stagedFile
                     )
+                    savedLabel = outputTreeLabel.ifBlank { "DOSSIER CHOISI" }
                 } else {
-                    ServiceStatusBus.setError("EXPORT 16-BIT VIDE")
+                    savedUri = MediaStoreExporter.publishWav(this@AcapellaForegroundService, stagedFile)
+                    savedLabel = "Music/VoxSplit"
                 }
+
+                if (savedUri == null) {
+                    ServiceStatusBus.setError("SAUVEGARDE IMPOSSIBLE")
+                    return@launch
+                }
+
+                ServiceStatusBus.setCompleted(
+                    outputName = finalName,
+                    outputUri = savedUri,
+                    savedLocationLabel = savedLabel,
+                    bpm = detectedBpm,
+                    key = detectedKey
+                )
             } catch (_: CancellationException) {
-                ServiceStatusBus.setCancelled(promotedOut16, publishedUri16)
+                ServiceStatusBus.setCancelled()
             } catch (_: UnsatisfiedLinkError) {
                 ServiceStatusBus.setError("MOTEUR NATIF ABSENT")
             } catch (e: Throwable) {
                 ServiceStatusBus.setError(e.message ?: "ERREUR INCONNUE")
             } finally {
                 activeJob = null
-                pendingTemps.forEach { runCatching { if (it.exists()) it.delete() } }
-                cleanupOrphanTemps(outputDir)
+                runCatching { tempWav?.delete() }
+                cleanupOrphanTemps(workDir)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -249,6 +253,12 @@ class AcapellaForegroundService : Service() {
         cancelRequested.set(true)
         serviceJob.cancel()
         super.onDestroy()
+    }
+
+    private fun sanitizeBaseName(rawName: String?): String {
+        val noExt = rawName?.substringBeforeLast('.')?.trim().orEmpty()
+        val cleaned = noExt.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_')
+        return if (cleaned.isNotBlank()) cleaned.take(48) else "voxsplit_${System.currentTimeMillis()}"
     }
 
     private fun startForegroundWithType(notification: Notification) {
@@ -308,22 +318,9 @@ class AcapellaForegroundService : Service() {
         manager.notify(NOTIFICATION_ID, buildNotification(text, progressPct, indeterminate))
     }
 
-    private fun promoteAtomic(tmp: File, dest: File): Boolean {
-        if (!tmp.exists() || tmp.length() <= 44L) {
-            tmp.delete()
-            return false
-        }
-        if (dest.exists()) dest.delete()
-        return tmp.renameTo(dest) || runCatching {
-            tmp.copyTo(dest, overwrite = true)
-            tmp.delete()
-            true
-        }.getOrDefault(false)
-    }
-
     private fun cleanupOrphanTemps(dir: File) {
         if (!dir.isDirectory) return
-        dir.listFiles { file -> file.isFile && file.name.endsWith(".wav.tmp") }
+        dir.listFiles { file -> file.isFile && (file.name.endsWith(".tmp") || file.name.endsWith(".wav")) }
             ?.forEach { file -> runCatching { file.delete() } }
     }
 
@@ -334,10 +331,11 @@ class AcapellaForegroundService : Service() {
         const val ACTION_STOP = "com.dedanche.acapella.ACTION_STOP"
         const val EXTRA_INTRA_THREADS = "intra_threads"
         const val EXTRA_CHUNK_SEC = "chunk_sec"
-        const val EXTRA_EXPORT_24B = "export_24b"
         const val EXTRA_HP_80HZ = "hp_80hz"
         const val EXTRA_MODEL_PATH = "model_path"
         const val EXTRA_INPUT_URI = "input_uri"
         const val EXTRA_AUDIO_NAME = "audio_name"
+        const val EXTRA_OUTPUT_TREE_URI = "output_tree_uri"
+        const val EXTRA_OUTPUT_TREE_LABEL = "output_tree_label"
     }
 }
