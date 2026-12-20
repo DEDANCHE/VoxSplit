@@ -78,7 +78,7 @@ fun AboutScreen(
             lines = listOf(
                 "VoxSplitP8P v1.0.0",
                 "Auteur : André (DEDANCHE)",
-                "Co-développement & audit : Google Gemini (Antigravity)",
+                "VIBECODED WITH GEMINI",
                 "Repo : github.com/DEDANCHE/VoxSplit",
                 "Séparation vocale hors ligne arm64-v8a"
             )
