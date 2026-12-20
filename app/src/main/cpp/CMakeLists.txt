@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.22.1)
+project("vocal_engine" LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_library(vocal_engine SHARED native_bridge.cpp)
+target_include_directories(vocal_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+set(ORT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/onnxruntime-android")
+set(ORT_LIB "${ORT_ROOT}/jni/${ANDROID_ABI}/libonnxruntime.so")
+if(EXISTS "${ORT_LIB}")
+    message(STATUS "VoxSplit: ONNX Runtime found at ${ORT_LIB}")
+    add_library(onnxruntime SHARED IMPORTED)
+    set_target_properties(onnxruntime PROPERTIES IMPORTED_LOCATION "${ORT_LIB}")
+    target_include_directories(vocal_engine PRIVATE "${ORT_ROOT}/headers")
+    target_compile_definitions(vocal_engine PRIVATE VOXSPLIT_HAS_ORT=1)
+    set(ORT_LINK_LIB onnxruntime)
+else()
+    message(WARNING "VoxSplit: ONNX Runtime absent at ${ORT_LIB}; building stub bridge.")
+    set(ORT_LINK_LIB "")
+endif()
+
+find_library(log-lib log)
+target_link_libraries(vocal_engine ${log-lib} ${ORT_LINK_LIB})

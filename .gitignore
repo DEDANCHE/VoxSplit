@@ -1,0 +1,32 @@
+# Android / Gradle
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Secrets & signature
+*.jks
+*.keystore
+key.properties
+google-services.json
+
+# Modèles IA & SDK binaires non redistribués
+*.ort
+*.onnx
+*.safetensors
+*.pt
+*.pth
+app/third_party/onnxruntime-android/
+
+# Logs & benchmarks locaux
+*.log
+*.csv
+run_4t.log
+run_6t.log
+bench_*.csv
