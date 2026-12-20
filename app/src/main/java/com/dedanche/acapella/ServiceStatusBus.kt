@@ -12,7 +12,9 @@ data class ServiceRunState(
     val isError: Boolean = false,
     val isCancelled: Boolean = false,
     val progressPct: Int = 0,
-    val statusText: String = "PRET (4 THREADS / FP16)",
+    val statusText: String = "PRET (5 THREADS / XNNPACK)",
+    val activeAudioName: String? = null,
+    val liveThermalLabel: String? = null,
     val lastOutputName: String? = null,
     val lastOutputPath: String? = null,
     val lastMaster24Path: String? = null,
@@ -26,14 +28,28 @@ object ServiceStatusBus {
     private val _state = MutableStateFlow(ServiceRunState())
     val state: StateFlow<ServiceRunState> = _state.asStateFlow()
 
-    fun setStarting(status: String = "DÉMARRAGE…") {
+    fun setStarting(
+        status: String = "DÉMARRAGE…",
+        audioName: String? = null,
+        thermalLabel: String? = null
+    ) {
         _state.value = ServiceRunState(
             isRunning = true,
             isCancelling = false,
             isError = false,
             isCancelled = false,
             progressPct = 0,
-            statusText = status
+            statusText = status,
+            activeAudioName = audioName,
+            liveThermalLabel = thermalLabel
+        )
+    }
+
+    fun setAnalysis(bpm: Float, key: String) {
+        val cur = _state.value
+        _state.value = cur.copy(
+            detectedBpm = bpm.takeIf { it > 0f },
+            detectedKey = key.takeIf { it.isNotBlank() && it != "N/A" }
         )
     }
 
@@ -43,14 +59,15 @@ object ServiceStatusBus {
         _state.value = cur.copy(isCancelling = true, statusText = "ANNULATION…")
     }
 
-    fun setProgress(pct: Int, status: String) {
+    fun setProgress(pct: Int, status: String, thermalLabel: String? = null) {
         val cur = _state.value
         _state.value = cur.copy(
             isRunning = true,
             isError = false,
             isCancelled = false,
             progressPct = pct.coerceIn(0, 100),
-            statusText = status
+            statusText = status,
+            liveThermalLabel = thermalLabel ?: cur.liveThermalLabel
         )
     }
 
@@ -62,15 +79,18 @@ object ServiceStatusBus {
         bpm: Float? = null,
         key: String? = null
     ) {
+        val cur = _state.value
+        val finalBpm = bpm?.takeIf { it > 0f } ?: cur.detectedBpm
+        val finalKey = key?.takeIf { it.isNotBlank() && it != "N/A" } ?: cur.detectedKey
         val analysisSuffix = buildString {
-            if (bpm != null && bpm > 0f) {
+            if (finalBpm != null && finalBpm > 0f) {
                 append(" | ")
-                append(bpm.toInt())
+                append(kotlin.math.round(finalBpm).toInt())
                 append(" BPM")
             }
-            if (!key.isNullOrBlank() && key != "N/A") {
+            if (!finalKey.isNullOrBlank() && finalKey != "N/A") {
                 append(" · ")
-                append(key)
+                append(finalKey)
             }
         }
         _state.value = ServiceRunState(
@@ -84,17 +104,20 @@ object ServiceStatusBus {
             } else {
                 "TERMINÉ : ${outputFile.name}$analysisSuffix"
             },
+            activeAudioName = cur.activeAudioName,
+            liveThermalLabel = cur.liveThermalLabel,
             lastOutputName = outputFile.name,
             lastOutputPath = outputFile.absolutePath,
             lastMaster24Path = master24File?.absolutePath,
             lastUri16 = uri16,
             lastUri24 = uri24,
-            detectedBpm = bpm,
-            detectedKey = key
+            detectedBpm = finalBpm,
+            detectedKey = finalKey
         )
     }
 
     fun setCancelled(preservedOut16: File? = null, preservedUri16: Uri? = null) {
+        val cur = _state.value
         val valid = preservedOut16?.takeIf { it.exists() && it.length() > 44L }
         _state.value = ServiceRunState(
             isRunning = false,
@@ -103,20 +126,27 @@ object ServiceStatusBus {
             isCancelled = true,
             progressPct = if (valid != null) 100 else 0,
             statusText = if (valid != null) "ANNULÉ (16B CONSERVÉ)" else "ANNULÉ",
+            activeAudioName = cur.activeAudioName,
+            liveThermalLabel = cur.liveThermalLabel,
             lastOutputName = valid?.name,
             lastOutputPath = valid?.absolutePath,
-            lastUri16 = if (valid != null) preservedUri16 else null
+            lastUri16 = if (valid != null) preservedUri16 else null,
+            detectedBpm = cur.detectedBpm,
+            detectedKey = cur.detectedKey
         )
     }
 
     fun setError(reason: String) {
+        val cur = _state.value
         _state.value = ServiceRunState(
             isRunning = false,
             isCancelling = false,
             isError = true,
             isCancelled = false,
             progressPct = 0,
-            statusText = "ERREUR : $reason"
+            statusText = "ERREUR : $reason",
+            activeAudioName = cur.activeAudioName,
+            liveThermalLabel = cur.liveThermalLabel
         )
     }
 }

@@ -42,6 +42,8 @@ data class AcapellaUiState(
     val thermalLabel: String = "NOMINAL",
     val selectedAudioName: String? = null,
     val selectedModelName: String? = null,
+    val detectedBpm: Float? = null,
+    val detectedKey: String? = null,
     val lastOutputPath: String? = null,
     val lastMaster24Path: String? = null,
     val activePreviewSlot: PreviewSlot = PreviewSlot.NONE,
@@ -91,7 +93,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.1",
+                text = "VOXSPLIT P8P // v1.0.2",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -150,6 +152,20 @@ fun AcapellaScreen(
                     trackColor = Color.DarkGray
                 )
             }
+            if ((state.detectedBpm != null && state.detectedBpm > 0f) ||
+                (!state.detectedKey.isNullOrBlank() && state.detectedKey != "N/A")
+            ) {
+                val bpmStr = state.detectedBpm?.takeIf { it > 0f }
+                    ?.let { "${kotlin.math.round(it).toInt()} BPM" } ?: "-- BPM"
+                val keyStr = state.detectedKey?.takeIf { it.isNotBlank() && it != "N/A" } ?: "--"
+                Text(
+                    text = "BPM: $bpmStr  |  KEY: $keyStr",
+                    color = accent,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp
+                )
+            }
         }
 
         SectionLabel("SOURCES (SAF)", fg)
@@ -177,7 +193,7 @@ fun AcapellaScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf(2, 4, 6).forEach { threads ->
+            listOf(2, 4, 5, 6).forEach { threads ->
                 ChipButton(
                     label = "${threads}T",
                     selected = state.intraThreads == threads,

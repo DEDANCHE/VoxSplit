@@ -5,6 +5,7 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
+import android.os.SystemClock
 import java.nio.FloatBuffer
 import kotlin.math.ceil
 import kotlin.math.max
@@ -13,9 +14,7 @@ import kotlin.math.min
 data class SeparationResult(
     val left: FloatArray,
     val right: FloatArray,
-    val sampleRate: Int,
-    val bpm: Float,
-    val key: String
+    val sampleRate: Int
 )
 
 data class MdxParams(
@@ -34,13 +33,18 @@ object MdxVocalSeparator {
         intraThreads: Int,
         params: MdxParams = MdxParams(),
         isCancelled: () -> Boolean,
-        onProgress: (Int, String) -> Unit
+        onProgress: (pct: Int, status: String, thermalLabel: String) -> Unit
     ): SeparationResult? {
+        val threads = intraThreads.coerceIn(1, 6)
         val env = OrtEnvironment.getEnvironment()
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(intraThreads.coerceIn(1, 6))
+            setIntraOpNumThreads(threads)
             setInterOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            // Enable ARM64 NEON XNNPACK EP when available; safely falls back to default CPU EP
+            runCatching {
+                addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+            }
         }
 
         return opts.use { sessionOptions ->
@@ -62,7 +66,8 @@ object MdxVocalSeparator {
                 val nFft = params.nFft
                 val hop = params.hopLength
                 val chunkSamples = max(hop, (dimT - 1) * hop)
-                val margin = min(chunkSamples / 8, 44100)
+                // ~0.18 s crossfade margin cuts chunk count ~30% vs 1.0 s while keeping clean seams
+                val margin = min(chunkSamples / 16, 8192)
                 val stepSamples = max(hop, chunkSamples - 2 * margin)
 
                 val totalSamples = min(audio.left.size, audio.right.size)
@@ -75,7 +80,10 @@ object MdxVocalSeparator {
                 val chunkR = FloatArray(chunkSamples)
                 val sepL = FloatArray(chunkSamples)
                 val sepR = FloatArray(chunkSamples)
+                val expectedSpecSize = 4 * dimF * dimT
+                val outSpec = FloatArray(expectedSpecSize)
                 val inputShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
+                val startMs = SystemClock.elapsedRealtime()
 
                 for (c in 0 until numChunks) {
                     if (isCancelled()) return null
@@ -90,16 +98,23 @@ object MdxVocalSeparator {
                     val spec = NativeEngine.mdxStftChunk(chunkL, chunkR, nFft, hop, dimF, dimT)
                         ?: return null
 
-                    val outSpec: FloatArray = OnnxTensor.createTensor(
+                    val tensorOk = OnnxTensor.createTensor(
                         env,
                         FloatBuffer.wrap(spec),
                         inputShape
                     ).use { tensor ->
                         session.run(mapOf(inputName to tensor)).use { result ->
-                            val raw = result[0].value as? Array<*> ?: return null
-                            flatten4D(raw, 4 * dimF * dimT) ?: return null
+                            val outTensor = result[0] as? OnnxTensor
+                            val fb = outTensor?.floatBuffer
+                            if (fb != null && fb.remaining() >= expectedSpecSize) {
+                                fb.get(outSpec, 0, expectedSpecSize)
+                                true
+                            } else {
+                                false
+                            }
                         }
                     }
+                    if (!tensorOk) return null
 
                     val istftOk = NativeEngine.mdxIstftChunk(outSpec, nFft, hop, dimF, dimT, sepL, sepR)
                     if (!istftOk) return null
@@ -120,9 +135,19 @@ object MdxVocalSeparator {
                         weightSum[dstIdx] += w
                     }
 
-                    val pct = 10 + (((c + 1) * 80) / numChunks)
+                    val done = c + 1
+                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    val avgPerChunkMs = elapsedMs.toDouble() / done.toDouble()
+                    val remainingSec = ((numChunks - done) * avgPerChunkMs / 1000.0).toInt().coerceAtLeast(0)
+                    val etaText = if (done < numChunks) " · ETA ${formatEta(remainingSec)}" else ""
+
+                    val pct = 10 + ((done * 80) / numChunks)
                     val thermal = ThermalMonitor.snapshot(context)
-                    onProgress(pct.coerceIn(10, 90), "IA ${c + 1}/$numChunks (${thermal.label})")
+                    onProgress(
+                        pct.coerceIn(10, 90),
+                        "IA $done/$numChunks (${thermal.label})$etaText",
+                        thermal.label
+                    )
 
                     if (thermal.label == "SEVERE" || thermal.label == "CRITICAL") {
                         runCatching { Thread.sleep(thermal.severePauseMs.toLong()) }
@@ -139,35 +164,18 @@ object MdxVocalSeparator {
                     }
                 }
 
-                val monoLen = min(totalSamples, audio.sampleRate * 30)
-                val mono = FloatArray(monoLen) { i -> 0.5f * (outLeft[i] + outRight[i]) }
-                val bpm = runCatching { NativeEngine.analyzeBpm(mono, audio.sampleRate) }.getOrDefault(0f)
-                val key = runCatching { NativeEngine.analyzeKey(mono, audio.sampleRate) }.getOrDefault("N/A")
-
                 SeparationResult(
                     left = outLeft,
                     right = outRight,
-                    sampleRate = audio.sampleRate,
-                    bpm = bpm,
-                    key = key
+                    sampleRate = audio.sampleRate
                 )
             }
         }
     }
 
-    private fun flatten4D(batch: Array<*>, expectedSize: Int): FloatArray? {
-        val chArr = batch.firstOrNull() as? Array<*> ?: return null
-        val out = FloatArray(expectedSize)
-        var offset = 0
-        for (chItem in chArr) {
-            val freqArr = chItem as? Array<*> ?: return null
-            for (freqItem in freqArr) {
-                val timeArr = freqItem as? FloatArray ?: return null
-                if (offset + timeArr.size > expectedSize) return null
-                System.arraycopy(timeArr, 0, out, offset, timeArr.size)
-                offset += timeArr.size
-            }
-        }
-        return if (offset == expectedSize) out else null
+    private fun formatEta(seconds: Int): String {
+        val m = seconds / 60
+        val s = seconds % 60
+        return if (m > 0) "${m}m${s.toString().padStart(2, '0')}s" else "${s}s"
     }
 }

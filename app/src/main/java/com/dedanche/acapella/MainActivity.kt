@@ -105,8 +105,11 @@ class MainActivity : ComponentActivity() {
                 isCancelling = runState.isCancelling,
                 isError = runState.isError,
                 progressPct = runState.progressPct,
-                selectedAudioName = selectedAudioName,
+                thermalLabel = runState.liveThermalLabel ?: uiState.thermalLabel,
+                selectedAudioName = selectedAudioName ?: runState.activeAudioName,
                 selectedModelName = selectedModelName,
+                detectedBpm = runState.detectedBpm,
+                detectedKey = runState.detectedKey,
                 lastOutputPath = runState.lastOutputPath,
                 lastMaster24Path = runState.lastMaster24Path,
                 activePreviewSlot = activePreviewSlot,
@@ -114,7 +117,7 @@ class MainActivity : ComponentActivity() {
                 statusText = if (showServiceStatus) {
                     runState.statusText
                 } else {
-                    "PRET (${uiState.intraThreads}T / ${uiState.chunkSec}S / FP16)"
+                    "PRET (${uiState.intraThreads}T / ${uiState.chunkSec}S / XNNPACK)"
                 }
             )
             if (showAbout) {
@@ -171,6 +174,7 @@ class MainActivity : ComponentActivity() {
                         putExtra(AcapellaForegroundService.EXTRA_HP_80HZ, uiState.hp80Hz)
                         selectedModelPath?.let { putExtra(AcapellaForegroundService.EXTRA_MODEL_PATH, it) }
                         selectedAudioUri?.let { putExtra(AcapellaForegroundService.EXTRA_INPUT_URI, it.toString()) }
+                        selectedAudioName?.let { putExtra(AcapellaForegroundService.EXTRA_AUDIO_NAME, it) }
                     }
                     ContextCompat.startForegroundService(this, intent)
                 }

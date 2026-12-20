@@ -1,76 +1,173 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <thread>
 #include <vector>
 
 namespace voxsplit {
 
-// Recursive mixed-radix Cooley-Tukey FFT supporting factors of 2, 3, and 5
-// (handles n_fft = 7680 = 2^9 * 3 * 5, 6144 = 2^11 * 3, 4096 = 2^12, etc.).
-inline void fftMixedRadix(std::vector<std::complex<double>>& buf, bool inverse) {
-    const size_t n = buf.size();
-    if (n <= 1) return;
+// Precomputed iterative Stockham auto-sort mixed-radix (2, 3, 5) FFT plan.
+// Zero heap allocations during transform execution; supports n_fft = 7680 (2^9 * 3 * 5).
+class MdxFftPlan {
+public:
+    struct Stage {
+        size_t len{1};
+        size_t radix{2};
+        size_t groups{1};
+        std::vector<std::complex<double>> twiddlesFwd; // size: (radix - 1) * len
+        std::vector<std::complex<double>> twiddlesInv;
+    };
 
-    size_t radix = 0;
-    if (n % 2 == 0) {
-        radix = 2;
-    } else if (n % 3 == 0) {
-        radix = 3;
-    } else if (n % 5 == 0) {
-        radix = 5;
-    } else {
-        // Fallback DFT for unexpected prime sizes
-        std::vector<std::complex<double>> out(n, {0.0, 0.0});
-        const double sign = inverse ? 1.0 : -1.0;
+    explicit MdxFftPlan(size_t n) : n_(n) {
+        if (n_ <= 1) return;
+        size_t rem = n_;
+        std::vector<size_t> radices;
+        while (rem % 2 == 0) { radices.push_back(2); rem /= 2; }
+        while (rem % 3 == 0) { radices.push_back(3); rem /= 3; }
+        while (rem % 5 == 0) { radices.push_back(5); rem /= 5; }
+        supported_ = (rem == 1);
+        if (!supported_) return;
+
         constexpr double kTwoPi = 6.28318530717958647692;
-        for (size_t k = 0; k < n; ++k) {
-            std::complex<double> sum{0.0, 0.0};
-            for (size_t t = 0; t < n; ++t) {
-                const double angle = sign * kTwoPi * static_cast<double>(k * t) / static_cast<double>(n);
-                sum += buf[t] * std::complex<double>(std::cos(angle), std::sin(angle));
+        size_t len = 1;
+        for (size_t r : radices) {
+            const size_t groups = n_ / (len * r);
+            Stage st;
+            st.len = len;
+            st.radix = r;
+            st.groups = groups;
+            st.twiddlesFwd.resize((r - 1) * len);
+            st.twiddlesInv.resize((r - 1) * len);
+            const double denom = static_cast<double>(len * r);
+            for (size_t p = 1; p < r; ++p) {
+                for (size_t k = 0; k < len; ++k) {
+                    const double angle = kTwoPi * static_cast<double>(p * k) / denom;
+                    const double c = std::cos(angle);
+                    const double s = std::sin(angle);
+                    st.twiddlesFwd[(p - 1) * len + k] = {c, -s};
+                    st.twiddlesInv[(p - 1) * len + k] = {c, s};
+                }
             }
-            out[k] = sum;
+            stages_.push_back(std::move(st));
+            len *= r;
         }
-        buf.swap(out);
-        return;
     }
 
-    const size_t m = n / radix;
-    std::vector<std::vector<std::complex<double>>> parts(radix, std::vector<std::complex<double>>(m));
-    for (size_t r = 0; r < radix; ++r) {
-        for (size_t i = 0; i < m; ++i) {
-            parts[r][i] = buf[i * radix + r];
-        }
-        fftMixedRadix(parts[r], inverse);
-    }
+    size_t size() const { return n_; }
 
-    constexpr double kTwoPi = 6.28318530717958647692;
-    const double sign = inverse ? 1.0 : -1.0;
-    for (size_t k = 0; k < m; ++k) {
-        for (size_t j = 0; j < radix; ++j) {
-            std::complex<double> sum{0.0, 0.0};
-            const size_t outIdx = j * m + k;
-            for (size_t r = 0; r < radix; ++r) {
-                const double angle = sign * kTwoPi * static_cast<double>(outIdx * r) / static_cast<double>(n);
-                sum += parts[r][k] * std::complex<double>(std::cos(angle), std::sin(angle));
+    // Transforms `inOut` in place using caller-owned `scratch` (size >= n_).
+    void execute(
+        std::vector<std::complex<double>>& inOut,
+        std::vector<std::complex<double>>& scratch,
+        bool inverse
+    ) const {
+        if (n_ <= 1) return;
+        if (!supported_) {
+            // Fallback DFT for unexpected prime lengths
+            const double sign = inverse ? 1.0 : -1.0;
+            constexpr double kTwoPi = 6.28318530717958647692;
+            for (size_t k = 0; k < n_; ++k) {
+                std::complex<double> sum{0.0, 0.0};
+                for (size_t t = 0; t < n_; ++t) {
+                    const double a = sign * kTwoPi * static_cast<double>(k * t) / static_cast<double>(n_);
+                    sum += inOut[t] * std::complex<double>(std::cos(a), std::sin(a));
+                }
+                scratch[k] = sum;
             }
-            buf[outIdx] = sum;
+            inOut.swap(scratch);
+            if (inverse) scaleInverse(inOut);
+            return;
+        }
+
+        static constexpr double kSqrt3Over2 = 0.86602540378443864676;
+        const double sign = inverse ? 1.0 : -1.0;
+        const std::complex<double> w3_1{-0.5, sign * kSqrt3Over2};
+        const std::complex<double> w3_2{-0.5, -sign * kSqrt3Over2};
+
+        std::array<std::complex<double>, 5> w5{};
+        constexpr double kTwoPi = 6.28318530717958647692;
+        for (size_t j = 0; j < 5; ++j) {
+            const double a = sign * kTwoPi * static_cast<double>(j) / 5.0;
+            w5[j] = {std::cos(a), std::sin(a)};
+        }
+
+        std::vector<std::complex<double>>* src = &inOut;
+        std::vector<std::complex<double>>* dst = &scratch;
+
+        for (const Stage& st : stages_) {
+            const size_t len = st.len;
+            const size_t r = st.radix;
+            const size_t groups = st.groups;
+            const auto& tw = inverse ? st.twiddlesInv : st.twiddlesFwd;
+
+            if (r == 2) {
+                for (size_t g = 0; g < groups; ++g) {
+                    const size_t dstBase = g * 2 * len;
+                    for (size_t k = 0; k < len; ++k) {
+                        const auto a = (*src)[g * len + k];
+                        const auto b = (*src)[(groups + g) * len + k] * tw[k];
+                        (*dst)[dstBase + k] = a + b;
+                        (*dst)[dstBase + len + k] = a - b;
+                    }
+                }
+            } else if (r == 3) {
+                for (size_t g = 0; g < groups; ++g) {
+                    const size_t dstBase = g * 3 * len;
+                    for (size_t k = 0; k < len; ++k) {
+                        const auto t0 = (*src)[g * len + k];
+                        const auto t1 = (*src)[(groups + g) * len + k] * tw[k];
+                        const auto t2 = (*src)[(2 * groups + g) * len + k] * tw[len + k];
+                        (*dst)[dstBase + k] = t0 + t1 + t2;
+                        (*dst)[dstBase + len + k] = t0 + t1 * w3_1 + t2 * w3_2;
+                        (*dst)[dstBase + 2 * len + k] = t0 + t1 * w3_2 + t2 * w3_1;
+                    }
+                }
+            } else { // r == 5
+                for (size_t g = 0; g < groups; ++g) {
+                    const size_t dstBase = g * 5 * len;
+                    for (size_t k = 0; k < len; ++k) {
+                        std::array<std::complex<double>, 5> t;
+                        t[0] = (*src)[g * len + k];
+                        for (size_t p = 1; p < 5; ++p) {
+                            t[p] = (*src)[(p * groups + g) * len + k] * tw[(p - 1) * len + k];
+                        }
+                        for (size_t q = 0; q < 5; ++q) {
+                            std::complex<double> acc = t[0];
+                            for (size_t p = 1; p < 5; ++p) {
+                                acc += t[p] * w5[(p * q) % 5];
+                            }
+                            (*dst)[dstBase + q * len + k] = acc;
+                        }
+                    }
+                }
+            }
+            std::swap(src, dst);
+        }
+
+        if (src != &inOut) {
+            inOut.swap(scratch);
+        }
+        if (inverse) {
+            scaleInverse(inOut);
         }
     }
-}
 
-inline void computeFftInPlace(std::vector<std::complex<double>>& buf, bool inverse) {
-    fftMixedRadix(buf, inverse);
-    if (inverse && !buf.empty()) {
-        const double invN = 1.0 / static_cast<double>(buf.size());
+private:
+    void scaleInverse(std::vector<std::complex<double>>& buf) const {
+        const double invN = 1.0 / static_cast<double>(n_);
         for (auto& v : buf) {
             v *= invN;
         }
     }
-}
+
+    size_t n_{0};
+    bool supported_{false};
+    std::vector<Stage> stages_;
+};
 
 inline std::vector<double> buildPeriodicHannWindow(size_t nFft) {
     std::vector<double> win(nFft, 0.0);
@@ -102,9 +199,11 @@ inline std::vector<float> mdxStftStereo(
     const size_t maxBins = std::min(dimF, nFft / 2 + 1);
     const size_t pad = nFft / 2;
     const std::vector<double> win = buildPeriodicHannWindow(nFft);
-    std::vector<std::complex<double>> fftBuf(nFft);
+    const MdxFftPlan plan(nFft);
 
     auto processChannel = [&](const float* signal, size_t chRe, size_t chIm) {
+        std::vector<std::complex<double>> fftBuf(nFft);
+        std::vector<std::complex<double>> scratch(nFft);
         for (size_t t = 0; t < dimT; ++t) {
             const ptrdiff_t frameStart = static_cast<ptrdiff_t>(t * hopLength) - static_cast<ptrdiff_t>(pad);
             for (size_t i = 0; i < nFft; ++i) {
@@ -116,7 +215,7 @@ inline std::vector<float> mdxStftStereo(
                 }
                 fftBuf[i] = {s * win[i], 0.0};
             }
-            computeFftInPlace(fftBuf, false);
+            plan.execute(fftBuf, scratch, false);
             for (size_t f = 0; f < maxBins; ++f) {
                 spec[chRe * planeSize + f * dimT + t] = static_cast<float>(fftBuf[f].real());
                 spec[chIm * planeSize + f * dimT + t] = static_cast<float>(fftBuf[f].imag());
@@ -124,8 +223,9 @@ inline std::vector<float> mdxStftStereo(
         }
     };
 
+    std::thread rightThread([&]() { processChannel(right, 2, 3); });
     processChannel(left, 0, 1);
-    processChannel(right, 2, 3);
+    rightThread.join();
     return spec;
 }
 
@@ -151,13 +251,13 @@ inline bool mdxIstftStereo(
     const size_t pad = nFft / 2;
     const size_t paddedLen = outSamples + 2 * pad;
     const std::vector<double> win = buildPeriodicHannWindow(nFft);
-    std::vector<std::complex<double>> fftBuf(nFft);
-    std::vector<double> acc(paddedLen, 0.0);
-    std::vector<double> winNorm(paddedLen, 0.0);
+    const MdxFftPlan plan(nFft);
 
     auto reconstructChannel = [&](size_t chRe, size_t chIm, float* dst) {
-        std::fill(acc.begin(), acc.end(), 0.0);
-        std::fill(winNorm.begin(), winNorm.end(), 0.0);
+        std::vector<std::complex<double>> fftBuf(nFft);
+        std::vector<std::complex<double>> scratch(nFft);
+        std::vector<double> acc(paddedLen, 0.0);
+        std::vector<double> winNorm(paddedLen, 0.0);
 
         for (size_t t = 0; t < dimT; ++t) {
             std::fill(fftBuf.begin(), fftBuf.end(), std::complex<double>{0.0, 0.0});
@@ -169,11 +269,10 @@ inline bool mdxIstftStereo(
                     std::isfinite(im) ? im : 0.0
                 };
             }
-            // Enforce Hermitian symmetry for real-valued iFFT
             for (size_t f = 1; f < nFft / 2; ++f) {
                 fftBuf[nFft - f] = std::conj(fftBuf[f]);
             }
-            computeFftInPlace(fftBuf, true);
+            plan.execute(fftBuf, scratch, true);
 
             const size_t offset = t * hopLength;
             for (size_t i = 0; i < nFft && (offset + i) < paddedLen; ++i) {
@@ -191,8 +290,9 @@ inline bool mdxIstftStereo(
         }
     };
 
+    std::thread rightThread([&]() { reconstructChannel(2, 3, outRight); });
     reconstructChannel(0, 1, outLeft);
-    reconstructChannel(2, 3, outRight);
+    rightThread.join();
     return true;
 }
 

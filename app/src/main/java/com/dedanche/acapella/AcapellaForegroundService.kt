@@ -62,10 +62,11 @@ class AcapellaForegroundService : Service() {
         val hp80Hz = intent?.getBooleanExtra(EXTRA_HP_80HZ, true) ?: true
         val modelPathExtra = intent?.getStringExtra(EXTRA_MODEL_PATH).orEmpty()
         val inputUriStr = intent?.getStringExtra(EXTRA_INPUT_URI).orEmpty()
+        val audioName = intent?.getStringExtra(EXTRA_AUDIO_NAME)
 
         val startMsg = "DÉMARRAGE (${intraThreads}T / ${chunkSec}S / ${thermal.label})…"
         startForegroundWithType(buildNotification(startMsg, 0, indeterminate = true))
-        ServiceStatusBus.setStarting(startMsg)
+        ServiceStatusBus.setStarting(startMsg, audioName = audioName, thermalLabel = thermal.label)
 
         activeJob = serviceScope.launch {
             val outputDir = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), "VoxSplit").apply { mkdirs() }
@@ -124,14 +125,29 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
+                // Analyze BPM & Key on the central 30 s of the full decoded mix (much more accurate than vocals alone)
+                val totalDecoded = kotlin.math.min(decoded.left.size, decoded.right.size)
+                val windowLen = kotlin.math.min(totalDecoded, decoded.sampleRate * 30)
+                val startOffset = ((totalDecoded - windowLen) / 2).coerceAtLeast(0)
+                val monoMix = FloatArray(windowLen) { i ->
+                    0.5f * (decoded.left[startOffset + i] + decoded.right[startOffset + i])
+                }
+                val detectedBpm = runCatching {
+                    NativeEngine.analyzeBpm(monoMix, decoded.sampleRate)
+                }.getOrDefault(0f)
+                val detectedKey = runCatching {
+                    NativeEngine.analyzeKey(monoMix, decoded.sampleRate)
+                }.getOrDefault("N/A")
+                ServiceStatusBus.setAnalysis(detectedBpm, detectedKey)
+
                 val separated = MdxVocalSeparator.separate(
                     context = this@AcapellaForegroundService,
                     modelPath = resolvedModelPath,
                     audio = decoded,
                     intraThreads = intraThreads,
                     isCancelled = { cancelRequested.get() },
-                    onProgress = { pct, status ->
-                        ServiceStatusBus.setProgress(pct, status)
+                    onProgress = { pct, status, liveThermal ->
+                        ServiceStatusBus.setProgress(pct, status, liveThermal)
                         updateNotification(status, pct, indeterminate = false)
                     }
                 )
@@ -144,12 +160,19 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
-                val tmp16 = File(outputDir, "${safeBaseName}_vocals_16b.wav.tmp")
-                val out16 = File(outputDir, "${safeBaseName}_vocals_16b.wav")
+                val bpmTag = if (detectedBpm > 0f) "_${kotlin.math.round(detectedBpm).toInt()}bpm" else ""
+                val keyTag = if (detectedKey.isNotBlank() && detectedKey != "N/A") {
+                    "_" + detectedKey.replace("#", "s")
+                } else {
+                    ""
+                }
+                val filePrefix = "${safeBaseName}${bpmTag}${keyTag}"
+                val tmp16 = File(outputDir, "${filePrefix}_vocals_16b.wav.tmp")
+                val out16 = File(outputDir, "${filePrefix}_vocals_16b.wav")
                 pendingTemps += tmp16
 
-                val tmp24 = if (export24b) File(outputDir, "${safeBaseName}_vocals_24b.wav.tmp") else null
-                val target24 = if (export24b) File(outputDir, "${safeBaseName}_vocals_24b.wav") else null
+                val tmp24 = if (export24b) File(outputDir, "${filePrefix}_vocals_24b.wav.tmp") else null
+                val target24 = if (export24b) File(outputDir, "${filePrefix}_vocals_24b.wav") else null
                 if (tmp24 != null) pendingTemps += tmp24
 
                 ServiceStatusBus.setProgress(95, "EXPORT WAV…")
@@ -188,8 +211,8 @@ class AcapellaForegroundService : Service() {
                         uri16 = publishedUri16,
                         master24File = out24,
                         uri24 = uri24,
-                        bpm = separated.bpm,
-                        key = separated.key
+                        bpm = detectedBpm,
+                        key = detectedKey
                     )
                 } else {
                     ServiceStatusBus.setError("EXPORT 16-BIT VIDE")
@@ -304,5 +327,6 @@ class AcapellaForegroundService : Service() {
         const val EXTRA_HP_80HZ = "hp_80hz"
         const val EXTRA_MODEL_PATH = "model_path"
         const val EXTRA_INPUT_URI = "input_uri"
+        const val EXTRA_AUDIO_NAME = "audio_name"
     }
 }

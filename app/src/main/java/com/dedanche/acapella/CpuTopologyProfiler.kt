@@ -31,7 +31,13 @@ object CpuTopologyProfiler {
         }
 
         val maxFreq = coreFreqs.maxOrNull() ?: 0L
-        val threshold = (maxFreq * 0.92).toLong()
+        val minFreq = coreFreqs.minOrNull() ?: 0L
+        // Detects prime + performance cores on tri-cluster SoCs (e.g. Tensor G3: 1xX3 + 4xA715 = 5/9C)
+        val threshold = if (maxFreq > minFreq) {
+            minFreq + ((maxFreq - minFreq) * 0.40).toLong()
+        } else {
+            (maxFreq * 0.92).toLong()
+        }
         val fastCores = coreFreqs.count { it >= threshold }.coerceAtLeast(1)
 
         val recommended = when {
