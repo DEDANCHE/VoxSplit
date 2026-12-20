@@ -46,7 +46,9 @@ data class AcapellaUiState(
     val detectedBpm: Float? = null,
     val detectedKey: String? = null,
     val sourceFormatLabel: String? = null,
-    val lastOutputName: String? = null
+    val lastOutputName: String? = null,
+    val isPreviewPlaying: Boolean = false,
+    val isPreviewPreparing: Boolean = false
 )
 
 @Composable
@@ -60,6 +62,7 @@ fun AcapellaScreen(
     onSelectChunkSec: (Int) -> Unit = {},
     onToggleHp80Hz: () -> Unit = {},
     onTogglePrismMode: () -> Unit = {},
+    onTogglePreview: () -> Unit = {},
     onShare: () -> Unit = {},
     onStopSplit: () -> Unit = {},
     onStartSplit: () -> Unit = {}
@@ -90,7 +93,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.4",
+                text = "VOXSPLIT P8P // v1.0.5",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -299,21 +302,48 @@ fun AcapellaScreen(
         }
 
         if (state.lastOutputName != null && !state.isRunning) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, borderColor, RoundedCornerShape(2.dp))
-                    .clickable(onClick = onShare)
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "SHARE WAV",
-                    color = fg,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp
-                )
+                val previewLabel = when {
+                    state.isPreviewPreparing -> "LOADING…"
+                    state.isPreviewPlaying -> "STOP PREVIEW"
+                    else -> "PREVIEW"
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .border(1.dp, if (state.isPreviewPlaying) accent else borderColor, RoundedCornerShape(2.dp))
+                        .background(if (state.isPreviewPlaying) accent else Color.Transparent)
+                        .clickable(enabled = !state.isPreviewPreparing, onClick = onTogglePreview)
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = previewLabel,
+                        color = if (state.isPreviewPlaying) Color.Black else fg,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .border(1.dp, borderColor, RoundedCornerShape(2.dp))
+                        .clickable(onClick = onShare)
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "SHARE WAV",
+                        color = fg,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    )
+                }
             }
         }
     }

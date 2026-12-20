@@ -23,6 +23,11 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private val previewPlayer = AudioPreviewPlayer()
+    private var isPreviewPlaying by mutableStateOf(false)
+    private var isPreviewPreparing by mutableStateOf(false)
+    private var activePreviewSessionId = 0L
+
     private var selectedAudioUri by mutableStateOf<Uri?>(null)
     private var selectedAudioName by mutableStateOf<String?>(null)
     private var selectedOutputTreeUri by mutableStateOf<String?>(null)
@@ -133,6 +138,8 @@ class MainActivity : ComponentActivity() {
                 detectedKey = runState.detectedKey,
                 sourceFormatLabel = runState.sourceFormatLabel,
                 lastOutputName = runState.lastOutputName,
+                isPreviewPlaying = isPreviewPlaying,
+                isPreviewPreparing = isPreviewPreparing,
                 statusText = if (showServiceStatus) {
                     runState.statusText
                 } else {
@@ -166,6 +173,7 @@ class MainActivity : ComponentActivity() {
                     onTogglePrismMode = {
                         persistState(uiState.copy(prismMode = !uiState.prismMode))
                     },
+                    onTogglePreview = { togglePreview(runState.lastOutputUri) },
                     onShare = { shareWav(runState.lastOutputUri) },
                     onStopSplit = {
                         val stopIntent = Intent(this, AcapellaForegroundService::class.java).apply {
@@ -192,6 +200,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchExtractionService() {
+        stopPreview()
         val intent = Intent(this, AcapellaForegroundService::class.java).apply {
             putExtra(AcapellaForegroundService.EXTRA_INTRA_THREADS, uiState.intraThreads)
             putExtra(AcapellaForegroundService.EXTRA_CHUNK_SEC, uiState.chunkSec)
@@ -287,6 +296,60 @@ class MainActivity : ComponentActivity() {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+
+    private fun togglePreview(uri: Uri?) {
+        val targetUri = uri ?: return
+        if (isPreviewPreparing) return
+        if (isPreviewPlaying && previewPlayer.isPlaying(activePreviewSessionId)) {
+            stopPreview()
+            return
+        }
+        stopPreview()
+        isPreviewPreparing = true
+        val startedId = previewPlayer.playUriAsync(
+            context = this,
+            uri = targetUri,
+            onPrepared = { sid ->
+                runOnUiThread {
+                    if (sid == activePreviewSessionId) {
+                        isPreviewPreparing = false
+                        isPreviewPlaying = true
+                    }
+                }
+            },
+            onStateChange = { sid, playing ->
+                runOnUiThread {
+                    if (sid == activePreviewSessionId && !playing) {
+                        isPreviewPreparing = false
+                        isPreviewPlaying = false
+                        activePreviewSessionId = 0L
+                    }
+                }
+            }
+        )
+        activePreviewSessionId = startedId
+        if (startedId == 0L) {
+            isPreviewPreparing = false
+            isPreviewPlaying = false
+        }
+    }
+
+    private fun stopPreview() {
+        previewPlayer.stop()
+        activePreviewSessionId = 0L
+        isPreviewPreparing = false
+        isPreviewPlaying = false
+    }
+
+    override fun onPause() {
+        stopPreview()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        stopPreview()
+        super.onDestroy()
     }
 
     private fun shareWav(uri: Uri?) {
