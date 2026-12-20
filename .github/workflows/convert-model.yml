@@ -1,0 +1,149 @@
+name: Convert & Store Vocal AI Model (.ort)
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_preset:
+        description: 'Modèle ONNX à télécharger et convertir en .ort (arm64)'
+        required: true
+        type: choice
+        default: Kim_Vocal_2
+        options:
+          - Kim_Vocal_2
+          - UVR-MDX-NET-Voc_FT
+          - UVR_MDXNET_Main
+          - UVR-MDX-NET-Inst_HQ_4
+          - custom
+      custom_url:
+        description: 'URL directe .onnx (utilisée uniquement si model_preset = custom)'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Publier aussi dans la GitHub Release "models-v1" (stockage permanent)'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  convert-model:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve model URL and name
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ inputs.model_preset }}" in
+            Kim_Vocal_2)
+              MODEL_NAME="Kim_Vocal_2"
+              MODEL_URL="https://huggingface.co/aaatmy/uvr-mdx-net-onnx/resolve/main/Kim_Vocal_2.onnx"
+              ;;
+            UVR-MDX-NET-Voc_FT)
+              MODEL_NAME="UVR-MDX-NET-Voc_FT"
+              MODEL_URL="https://huggingface.co/aaatmy/uvr-mdx-net-onnx/resolve/main/UVR-MDX-NET-Voc_FT.onnx"
+              ;;
+            UVR_MDXNET_Main)
+              MODEL_NAME="UVR_MDXNET_Main"
+              MODEL_URL="https://huggingface.co/notabilia/uvr5-models/resolve/main/UVR_MDXNET_Main.onnx"
+              ;;
+            UVR-MDX-NET-Inst_HQ_4)
+              MODEL_NAME="UVR-MDX-NET-Inst_HQ_4"
+              MODEL_URL="https://huggingface.co/aaatmy/uvr-mdx-net-onnx/resolve/main/UVR-MDX-NET-Inst_HQ_4.onnx"
+              ;;
+            custom)
+              MODEL_URL="${{ inputs.custom_url }}"
+              if [[ -z "$MODEL_URL" ]]; then
+                echo "ERROR: custom_url est requis quand model_preset=custom" >&2
+                exit 1
+              fi
+              BASE="$(basename "${MODEL_URL%%\?*}")"
+              MODEL_NAME="${BASE%.onnx}"
+              ;;
+            *)
+              echo "ERROR: preset inconnu" >&2
+              exit 1
+              ;;
+          esac
+          echo "model_name=$MODEL_NAME" >> "$GITHUB_OUTPUT"
+          echo "model_url=$MODEL_URL" >> "$GITHUB_OUTPUT"
+          echo "Resolved: $MODEL_NAME -> $MODEL_URL"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ONNX Runtime conversion tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade onnxruntime onnx
+
+      - name: Download ONNX model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          curl -fL --retry 3 --retry-delay 5 \
+            -o "work/${{ steps.resolve.outputs.model_name }}.onnx" \
+            "${{ steps.resolve.outputs.model_url }}"
+          ls -lh "work/${{ steps.resolve.outputs.model_name }}.onnx"
+
+      - name: Convert .onnx to .ort (arm64 / Fixed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m onnxruntime.tools.convert_onnx_models_to_ort \
+            "work/${{ steps.resolve.outputs.model_name }}.onnx" \
+            --optimization_style Fixed \
+            --target_platform arm64
+          ls -lh work/
+
+      - name: Compute SHA-256 and summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORT_FILE="work/${{ steps.resolve.outputs.model_name }}.ort"
+          if [[ ! -f "$ORT_FILE" ]]; then
+            echo "ERROR: fichier $ORT_FILE introuvable après conversion" >&2
+            exit 1
+          fi
+          sha256sum "$ORT_FILE" | tee "${ORT_FILE}.sha256"
+          {
+            echo "### Modèle converti : \`${{ steps.resolve.outputs.model_name }}.ort\`"
+            echo "- Source : \`${{ steps.resolve.outputs.model_url }}\`"
+            echo "- SHA-256 : \`$(cat "${ORT_FILE}.sha256")\`"
+            echo "- Taille : $(du -h "$ORT_FILE" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload .ort model as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.resolve.outputs.model_name }}-ort-arm64
+          path: |
+            work/*.ort
+            work/*.sha256
+            work/*.required_operators.config
+          retention-days: 30
+
+      - name: Publish to GitHub Release (models-v1)
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="models-v1"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "VoxSplitP8P AI Models (v1)" \
+              --notes "Modèles vocaux convertis en format ONNX Runtime Mobile (.ort, arm64, Fixed) via GitHub Actions. Vérifier les licences amont (UVR / KUIELab MDX-Net) avant toute redistribution commerciale."
+          fi
+          FILES=(work/*.ort work/*.sha256)
+          if compgen -G "work/*.required_operators.config" > /dev/null; then
+            FILES+=(work/*.required_operators.config)
+          fi
+          gh release upload "$TAG" "${FILES[@]}" --clobber
