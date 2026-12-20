@@ -15,6 +15,34 @@ object NativeEngine {
 
     external fun analyzeKey(mono: FloatArray, sampleRate: Int): String
 
+    external fun mdxStftChunk(
+        left: FloatArray,
+        right: FloatArray,
+        nFft: Int,
+        hopLength: Int,
+        dimF: Int,
+        dimT: Int
+    ): FloatArray?
+
+    external fun mdxIstftChunk(
+        spec: FloatArray,
+        nFft: Int,
+        hopLength: Int,
+        dimF: Int,
+        dimT: Int,
+        outLeft: FloatArray,
+        outRight: FloatArray
+    ): Boolean
+
+    external fun postProcessAndExportWav(
+        left: FloatArray,
+        right: FloatArray,
+        sampleRate: Int,
+        hp80Hz: Boolean,
+        outPath16: String,
+        outPath24: String?
+    ): Boolean
+
     external fun extractVocalsPlanar(
         modelPath: String,
         outputPath16: String,

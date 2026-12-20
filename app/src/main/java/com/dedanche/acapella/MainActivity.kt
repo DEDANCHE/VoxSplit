@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
     private var selectedAudioName by mutableStateOf<String?>(null)
     private var selectedModelPath by mutableStateOf<String?>(null)
     private var selectedModelName by mutableStateOf<String?>(null)
+    private var showAbout by mutableStateOf(false)
     private var uiState by mutableStateOf(AcapellaUiState())
 
     private val notificationPermissionLauncher =
@@ -66,6 +67,19 @@ class MainActivity : ComponentActivity() {
         val saved = AppPrefs.load(this, topo.recommendedIntraThreads, 8)
         selectedModelPath = saved.modelPath?.takeIf { File(it).exists() }
         selectedModelName = if (selectedModelPath != null) saved.modelDisplayName else null
+
+        if (selectedModelPath == null) {
+            lifecycleScope.launch {
+                val bundled = withContext(Dispatchers.IO) {
+                    ModelAssetManager.ensureBundledModel(this@MainActivity)
+                }
+                if (bundled != null && selectedModelPath == null) {
+                    selectedModelPath = bundled.path
+                    selectedModelName = bundled.displayName
+                    persistState(uiState)
+                }
+            }
+        }
 
         uiState = AcapellaUiState(
             prismMode = saved.prismMode,
@@ -103,9 +117,16 @@ class MainActivity : ComponentActivity() {
                     "PRET (${uiState.intraThreads}T / ${uiState.chunkSec}S / FP16)"
                 }
             )
-            AcapellaScreen(
-                state = merged,
-                onPickAudio = { audioPickerLauncher.launch(arrayOf("audio/*")) },
+            if (showAbout) {
+                AboutScreen(
+                    prismMode = uiState.prismMode,
+                    onBack = { showAbout = false }
+                )
+            } else {
+                AcapellaScreen(
+                    state = merged,
+                    onOpenAbout = { showAbout = true },
+                    onPickAudio = { audioPickerLauncher.launch(arrayOf("audio/*")) },
                 onPickModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
                 onSelectThreads = { threads ->
                     persistState(uiState.copy(intraThreads = threads.coerceIn(2, 6)))
@@ -154,6 +175,7 @@ class MainActivity : ComponentActivity() {
                     ContextCompat.startForegroundService(this, intent)
                 }
             )
+            }
         }
     }
 
@@ -173,8 +195,10 @@ class MainActivity : ComponentActivity() {
 
     private fun importModelFromUri(uri: Uri) {
         val displayName = queryDisplayName(uri) ?: "model.ort"
-        if (!displayName.endsWith(".ort", ignoreCase = true)) {
-            ServiceStatusBus.setError("FORMAT MODÈLE INVALIDE (.ORT REQUIS)")
+        if (!displayName.endsWith(".ort", ignoreCase = true) &&
+            !displayName.endsWith(".onnx", ignoreCase = true)
+        ) {
+            ServiceStatusBus.setError("FORMAT MODÈLE INVALIDE (.ORT/.ONNX REQUIS)")
             return
         }
         lifecycleScope.launch {

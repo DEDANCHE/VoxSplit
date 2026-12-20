@@ -18,10 +18,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AcapellaForegroundService : Service() {
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Default)
+    private val cancelRequested = AtomicBoolean(false)
     @Volatile
     private var activeJob: Job? = null
 
@@ -35,6 +37,7 @@ class AcapellaForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             if (activeJob?.isActive == true) {
+                cancelRequested.set(true)
                 ServiceStatusBus.setCancelling()
                 updateNotification("ANNULATION…", 0, indeterminate = true)
                 runCatching { NativeEngine.cancel() }
@@ -49,6 +52,7 @@ class AcapellaForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        cancelRequested.set(false)
         val topo = CpuTopologyProfiler.detect(minThreads = 2, maxThreads = 6)
         val thermal = ThermalMonitor.snapshot(this)
         val intraThreads = intent?.getIntExtra(EXTRA_INTRA_THREADS, topo.recommendedIntraThreads)
@@ -56,7 +60,7 @@ class AcapellaForegroundService : Service() {
         val chunkSec = intent?.getIntExtra(EXTRA_CHUNK_SEC, 8)?.coerceIn(6, 10) ?: 8
         val export24b = intent?.getBooleanExtra(EXTRA_EXPORT_24B, false) ?: false
         val hp80Hz = intent?.getBooleanExtra(EXTRA_HP_80HZ, true) ?: true
-        val modelPath = intent?.getStringExtra(EXTRA_MODEL_PATH).orEmpty()
+        val modelPathExtra = intent?.getStringExtra(EXTRA_MODEL_PATH).orEmpty()
         val inputUriStr = intent?.getStringExtra(EXTRA_INPUT_URI).orEmpty()
 
         val startMsg = "DÉMARRAGE (${intraThreads}T / ${chunkSec}S / ${thermal.label})…"
@@ -83,8 +87,14 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
-                if (modelPath.isBlank() || !File(modelPath).exists()) {
-                    ServiceStatusBus.setError("MODÈLE .ORT NON CONFIGURÉ")
+                val resolvedModelPath = if (modelPathExtra.isNotBlank() && File(modelPathExtra).exists()) {
+                    modelPathExtra
+                } else {
+                    ModelAssetManager.ensureBundledModel(this@AcapellaForegroundService)?.path.orEmpty()
+                }
+
+                if (resolvedModelPath.isBlank() || !File(resolvedModelPath).exists()) {
+                    ServiceStatusBus.setError("MODÈLE .ORT/.ONNX NON CONFIGURÉ")
                     return@launch
                 }
 
@@ -93,42 +103,70 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
-                val tmp16 = File(outputDir, "${safeBaseName}_vocals_16b48k.wav.tmp")
-                val out16 = File(outputDir, "${safeBaseName}_vocals_16b48k.wav")
-                pendingTemps += tmp16
+                ServiceStatusBus.setProgress(2, "DÉCODAGE AUDIO…")
+                updateNotification("DÉCODAGE AUDIO…", 2, indeterminate = false)
 
-                val tmp24 = if (export24b) File(outputDir, "${safeBaseName}_vocals_24b48k.wav.tmp") else null
-                val target24 = if (export24b) File(outputDir, "${safeBaseName}_vocals_24b48k.wav") else null
-                if (tmp24 != null) pendingTemps += tmp24
-
-                val code = NativeEngine.extractVocalsPlanar(
-                    modelPath = modelPath,
-                    outputPath16 = tmp16.absolutePath,
-                    outputPath24 = tmp24?.absolutePath,
-                    chunkSec = chunkSec,
-                    intraThreads = intraThreads,
-                    hp80Hz = hp80Hz,
-                    moderatePauseMs = thermal.moderatePauseMs,
-                    severePauseMs = thermal.severePauseMs,
-                    listener = object : ProgressListener {
-                        override fun onProgress(pct: Int, status: String) {
-                            ServiceStatusBus.setProgress(pct, status)
-                            updateNotification(status, pct, indeterminate = false)
-                        }
+                val decoded = AudioDecoder.decodeToStereo44k(
+                    context = this@AcapellaForegroundService,
+                    uri = Uri.parse(inputUriStr),
+                    isCancelled = { cancelRequested.get() },
+                    onProgress = { decodePct ->
+                        val mapped = 2 + (decodePct * 8) / 100
+                        ServiceStatusBus.setProgress(mapped, "DÉCODAGE $decodePct%")
                     }
                 )
-
-                if (code == 1) {
+                if (cancelRequested.get()) {
                     ServiceStatusBus.setCancelled(promotedOut16, publishedUri16)
                     return@launch
                 }
-                if (code != 0) {
-                    ServiceStatusBus.setError("ÉCHEC MOTEUR NATIF ($code)")
+                if (decoded == null) {
+                    ServiceStatusBus.setError("DÉCODAGE AUDIO ÉCHOUÉ")
                     return@launch
                 }
 
-                ServiceStatusBus.setProgress(100, "EXPORT…")
-                updateNotification("EXPORT…", 100, indeterminate = true)
+                val separated = MdxVocalSeparator.separate(
+                    context = this@AcapellaForegroundService,
+                    modelPath = resolvedModelPath,
+                    audio = decoded,
+                    intraThreads = intraThreads,
+                    isCancelled = { cancelRequested.get() },
+                    onProgress = { pct, status ->
+                        ServiceStatusBus.setProgress(pct, status)
+                        updateNotification(status, pct, indeterminate = false)
+                    }
+                )
+                if (cancelRequested.get()) {
+                    ServiceStatusBus.setCancelled(promotedOut16, publishedUri16)
+                    return@launch
+                }
+                if (separated == null) {
+                    ServiceStatusBus.setError("INFÉRENCE MDX-NET ÉCHOUÉE")
+                    return@launch
+                }
+
+                val tmp16 = File(outputDir, "${safeBaseName}_vocals_16b.wav.tmp")
+                val out16 = File(outputDir, "${safeBaseName}_vocals_16b.wav")
+                pendingTemps += tmp16
+
+                val tmp24 = if (export24b) File(outputDir, "${safeBaseName}_vocals_24b.wav.tmp") else null
+                val target24 = if (export24b) File(outputDir, "${safeBaseName}_vocals_24b.wav") else null
+                if (tmp24 != null) pendingTemps += tmp24
+
+                ServiceStatusBus.setProgress(95, "EXPORT WAV…")
+                updateNotification("EXPORT WAV…", 95, indeterminate = true)
+
+                val exported = NativeEngine.postProcessAndExportWav(
+                    left = separated.left,
+                    right = separated.right,
+                    sampleRate = separated.sampleRate,
+                    hp80Hz = hp80Hz,
+                    outPath16 = tmp16.absolutePath,
+                    outPath24 = tmp24?.absolutePath
+                )
+                if (!exported) {
+                    ServiceStatusBus.setError("ÉCHEC EXPORT WAV")
+                    return@launch
+                }
 
                 if (promoteAtomic(tmp16, out16)) {
                     pendingTemps.remove(tmp16)
@@ -145,7 +183,14 @@ class AcapellaForegroundService : Service() {
                 }
 
                 if (promotedOut16 != null) {
-                    ServiceStatusBus.setCompleted(promotedOut16, publishedUri16, out24, uri24)
+                    ServiceStatusBus.setCompleted(
+                        outputFile = promotedOut16,
+                        uri16 = publishedUri16,
+                        master24File = out24,
+                        uri24 = uri24,
+                        bpm = separated.bpm,
+                        key = separated.key
+                    )
                 } else {
                     ServiceStatusBus.setError("EXPORT 16-BIT VIDE")
                 }
@@ -167,6 +212,7 @@ class AcapellaForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        cancelRequested.set(true)
         serviceJob.cancel()
         super.onDestroy()
     }

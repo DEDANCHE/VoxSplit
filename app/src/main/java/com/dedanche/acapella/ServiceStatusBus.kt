@@ -17,7 +17,9 @@ data class ServiceRunState(
     val lastOutputPath: String? = null,
     val lastMaster24Path: String? = null,
     val lastUri16: Uri? = null,
-    val lastUri24: Uri? = null
+    val lastUri24: Uri? = null,
+    val detectedBpm: Float? = null,
+    val detectedKey: String? = null
 )
 
 object ServiceStatusBus {
@@ -56,8 +58,21 @@ object ServiceStatusBus {
         outputFile: File,
         uri16: Uri?,
         master24File: File? = null,
-        uri24: Uri? = null
+        uri24: Uri? = null,
+        bpm: Float? = null,
+        key: String? = null
     ) {
+        val analysisSuffix = buildString {
+            if (bpm != null && bpm > 0f) {
+                append(" | ")
+                append(bpm.toInt())
+                append(" BPM")
+            }
+            if (!key.isNullOrBlank() && key != "N/A") {
+                append(" · ")
+                append(key)
+            }
+        }
         _state.value = ServiceRunState(
             isRunning = false,
             isCancelling = false,
@@ -65,15 +80,17 @@ object ServiceStatusBus {
             isCancelled = false,
             progressPct = 100,
             statusText = if (master24File != null) {
-                "TERMINÉ : ${outputFile.name} (+24-BIT)"
+                "TERMINÉ : ${outputFile.name} (+24-BIT)$analysisSuffix"
             } else {
-                "TERMINÉ : ${outputFile.name}"
+                "TERMINÉ : ${outputFile.name}$analysisSuffix"
             },
             lastOutputName = outputFile.name,
             lastOutputPath = outputFile.absolutePath,
             lastMaster24Path = master24File?.absolutePath,
             lastUri16 = uri16,
-            lastUri24 = uri24
+            lastUri24 = uri24,
+            detectedBpm = bpm,
+            detectedKey = key
         )
     }
 

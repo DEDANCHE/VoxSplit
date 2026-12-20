@@ -51,6 +51,7 @@ data class AcapellaUiState(
 @Composable
 fun AcapellaScreen(
     state: AcapellaUiState,
+    onOpenAbout: () -> Unit = {},
     onPickAudio: () -> Unit = {},
     onPickModel: () -> Unit = {},
     onSelectThreads: (Int) -> Unit = {},
@@ -96,20 +97,34 @@ fun AcapellaScreen(
                 fontWeight = FontWeight.Bold,
                 fontSize = 14.sp
             )
-            Text(
-                text = buildString {
-                    if (state.cpuSummary.isNotBlank()) {
-                        append(state.cpuSummary)
-                        append(" | ")
-                    }
-                    append("THERM: ")
-                    append(state.thermalLabel)
-                },
-                color = thermalColor,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp
-            )
+            Box(
+                modifier = Modifier
+                    .border(1.dp, borderColor, RoundedCornerShape(2.dp))
+                    .clickable(onClick = onOpenAbout)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "ABOUT",
+                    color = fg,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp
+                )
+            }
         }
+        Text(
+            text = buildString {
+                if (state.cpuSummary.isNotBlank()) {
+                    append(state.cpuSummary)
+                    append(" | ")
+                }
+                append("THERM: ")
+                append(state.thermalLabel)
+            },
+            color = thermalColor,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp
+        )
 
         val statusBorder = if (state.isError) errorColor else borderColor
         Column(

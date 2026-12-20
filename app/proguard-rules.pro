@@ -10,5 +10,9 @@
     <methods>;
 }
 
+# Préserver ONNX Runtime Java/JNI
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+
 # Éviter le stripping des métadonnées utiles au diagnostic natif
 -keepattributes SourceFile,LineNumberTable

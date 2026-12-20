@@ -25,9 +25,28 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("VOXSPLIT_KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("VOXSPLIT_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("VOXSPLIT_KEY_ALIAS")
+                keyPassword = System.getenv("VOXSPLIT_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
+            val hasCustomKeystore = !System.getenv("VOXSPLIT_KEYSTORE_PATH").isNullOrBlank() &&
+                file(System.getenv("VOXSPLIT_KEYSTORE_PATH")).exists()
+            signingConfig = if (hasCustomKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -44,6 +63,9 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    androidResources {
+        noCompress += listOf("ort", "onnx")
     }
     packaging {
         jniLibs {
@@ -64,4 +86,5 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 }
