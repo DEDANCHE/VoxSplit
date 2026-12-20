@@ -76,7 +76,7 @@ fun AboutScreen(
             borderColor = borderColor,
             fg = fg,
             lines = listOf(
-                "VoxSplitP8P v1.0.0",
+                "VoxSplitP8P v1.0.1",
                 "Auteur : André (DEDANCHE)",
                 "VIBECODED WITH GEMINI",
                 "Repo : github.com/DEDANCHE/VoxSplit",
