@@ -8,16 +8,89 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import java.nio.ByteOrder
+import kotlin.math.roundToInt
 
 data class DecodedStereoAudio(
     val left: FloatArray,
     val right: FloatArray,
-    val sampleRate: Int
-)
+    val sampleRate: Int,
+    val sourceSampleRate: Int = sampleRate,
+    val sourceBitDepth: Int = 16
+) {
+    val sourceFormatLabel: String
+        get() {
+            val khz = if (sourceSampleRate % 1000 == 0) {
+                "${sourceSampleRate / 1000}"
+            } else {
+                String.format(java.util.Locale.US, "%.1f", sourceSampleRate / 1000.0)
+            }
+            return "${sourceBitDepth}B / ${khz}KHZ"
+        }
+}
 
 object AudioDecoder {
     const val TARGET_SAMPLE_RATE = 44100
     private const val TIMEOUT_US = 10_000L
+
+    private fun probeHeaderBitDepth(context: Context, uri: Uri): Int? = runCatching {
+        val header = ByteArray(256)
+        val read = context.contentResolver.openInputStream(uri)?.use { it.read(header) } ?: return null
+        if (read < 12) return null
+
+        // WAV / RIFF: parse chunks to locate "fmt " and read bitsPerSample (LE uint16 at +14)
+        if (header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
+            header[8] == 'W'.code.toByte() && header[9] == 'A'.code.toByte() &&
+            header[10] == 'V'.code.toByte() && header[11] == 'E'.code.toByte()
+        ) {
+            var pos = 12
+            while (pos + 8 <= read) {
+                val id0 = header[pos].toInt().toChar()
+                val id1 = header[pos + 1].toInt().toChar()
+                val id2 = header[pos + 2].toInt().toChar()
+                val id3 = header[pos + 3].toInt().toChar()
+                val size = (header[pos + 4].toInt() and 0xFF) or
+                    ((header[pos + 5].toInt() and 0xFF) shl 8) or
+                    ((header[pos + 6].toInt() and 0xFF) shl 16) or
+                    ((header[pos + 7].toInt() and 0xFF) shl 24)
+                if (id0 == 'f' && id1 == 'm' && id2 == 't' && id3 == ' ' && pos + 8 + 16 <= read) {
+                    val bps = (header[pos + 22].toInt() and 0xFF) or
+                        ((header[pos + 23].toInt() and 0xFF) shl 8)
+                    return if (bps >= 24) 24 else 16
+                }
+                if (size < 0 || pos + 8 + size > read) break
+                pos += 8 + size + (size and 1)
+            }
+        }
+
+        // FLAC: "fLaC" + STREAMINFO metadata block (type 0): bits-per-sample is 5 bits starting at byte 20.4
+        if (read >= 22 &&
+            header[0] == 'f'.code.toByte() && header[1] == 'L'.code.toByte() &&
+            header[2] == 'a'.code.toByte() && header[3] == 'C'.code.toByte()
+        ) {
+            val blockType = header[4].toInt() and 0x7F
+            if (blockType == 0) {
+                val b20 = header[20].toInt() and 0xFF
+                val b21 = header[21].toInt() and 0xFF
+                val bpsMinus1 = ((b20 and 0x01) shl 4) or ((b21 shr 4) and 0x0F)
+                val bps = bpsMinus1 + 1
+                return if (bps >= 24) 24 else 16
+            }
+        }
+        null
+    }.getOrNull()
+
+    private fun isHighBitDepthEncoding(encoding: Int): Boolean {
+        if (encoding == AudioFormat.ENCODING_PCM_FLOAT) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ||
+                encoding == AudioFormat.ENCODING_PCM_32BIT
+            ) {
+                return true
+            }
+        }
+        return false
+    }
 
     fun decodeToStereo44k(
         context: Context,
@@ -25,6 +98,7 @@ object AudioDecoder {
         isCancelled: () -> Boolean,
         onProgress: (Int) -> Unit = {}
     ): DecodedStereoAudio? {
+        val headerBitDepth = probeHeaderBitDepth(context, uri)
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -60,7 +134,14 @@ object AudioDecoder {
             } else {
                 2
             }
-            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var pcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                inputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)
+            ) {
+                inputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+            var detectedHighBitDepth = isHighBitDepthEncoding(pcmEncoding)
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(inputFormat, null, null, 0)
@@ -112,6 +193,9 @@ object AudioDecoder {
                             fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
                         ) {
                             pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            if (isHighBitDepthEncoding(pcmEncoding)) {
+                                detectedHighBitDepth = true
+                            }
                         }
                     }
                     outIdx >= 0 -> {
@@ -187,12 +271,21 @@ object AudioDecoder {
                 offset += l.size
             }
 
-            if (srcSampleRate == TARGET_SAMPLE_RATE || srcSampleRate <= 0) {
-                return DecodedStereoAudio(rawLeft, rawRight, TARGET_SAMPLE_RATE)
+            val preservedSampleRate = if (srcSampleRate > 0) srcSampleRate else TARGET_SAMPLE_RATE
+            val preservedBitDepth = headerBitDepth ?: if (detectedHighBitDepth) 24 else 16
+
+            if (preservedSampleRate == TARGET_SAMPLE_RATE) {
+                return DecodedStereoAudio(
+                    left = rawLeft,
+                    right = rawRight,
+                    sampleRate = TARGET_SAMPLE_RATE,
+                    sourceSampleRate = preservedSampleRate,
+                    sourceBitDepth = preservedBitDepth
+                )
             }
 
-            val ratio = srcSampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
-            val targetFrames = (totalFrames / ratio).toInt().coerceAtLeast(1)
+            val ratio = preservedSampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+            val targetFrames = (totalFrames / ratio).roundToInt().coerceAtLeast(1)
             val resLeft = FloatArray(targetFrames)
             val resRight = FloatArray(targetFrames)
             for (i in 0 until targetFrames) {
@@ -203,7 +296,13 @@ object AudioDecoder {
                 resLeft[i] = rawLeft[idx0] + (rawLeft[idx1] - rawLeft[idx0]) * frac
                 resRight[i] = rawRight[idx0] + (rawRight[idx1] - rawRight[idx0]) * frac
             }
-            return DecodedStereoAudio(resLeft, resRight, TARGET_SAMPLE_RATE)
+            return DecodedStereoAudio(
+                left = resLeft,
+                right = resRight,
+                sampleRate = TARGET_SAMPLE_RATE,
+                sourceSampleRate = preservedSampleRate,
+                sourceBitDepth = preservedBitDepth
+            )
         } catch (_: Throwable) {
             return null
         } finally {

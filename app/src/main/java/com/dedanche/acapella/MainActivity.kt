@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
                 selectedModelName = selectedModelName,
                 detectedBpm = runState.detectedBpm,
                 detectedKey = runState.detectedKey,
+                sourceFormatLabel = runState.sourceFormatLabel,
                 lastOutputPath = runState.lastOutputPath,
                 lastMaster24Path = runState.lastMaster24Path,
                 activePreviewSlot = activePreviewSlot,

@@ -21,7 +21,8 @@ data class ServiceRunState(
     val lastUri16: Uri? = null,
     val lastUri24: Uri? = null,
     val detectedBpm: Float? = null,
-    val detectedKey: String? = null
+    val detectedKey: String? = null,
+    val sourceFormatLabel: String? = null
 )
 
 object ServiceStatusBus {
@@ -45,11 +46,12 @@ object ServiceStatusBus {
         )
     }
 
-    fun setAnalysis(bpm: Float, key: String) {
+    fun setAnalysis(bpm: Float, key: String, sourceFormatLabel: String? = null) {
         val cur = _state.value
         _state.value = cur.copy(
             detectedBpm = bpm.takeIf { it > 0f },
-            detectedKey = key.takeIf { it.isNotBlank() && it != "N/A" }
+            detectedKey = key.takeIf { it.isNotBlank() && it != "N/A" },
+            sourceFormatLabel = sourceFormatLabel ?: cur.sourceFormatLabel
         )
     }
 
@@ -112,7 +114,8 @@ object ServiceStatusBus {
             lastUri16 = uri16,
             lastUri24 = uri24,
             detectedBpm = finalBpm,
-            detectedKey = finalKey
+            detectedKey = finalKey,
+            sourceFormatLabel = cur.sourceFormatLabel
         )
     }
 
@@ -132,7 +135,8 @@ object ServiceStatusBus {
             lastOutputPath = valid?.absolutePath,
             lastUri16 = if (valid != null) preservedUri16 else null,
             detectedBpm = cur.detectedBpm,
-            detectedKey = cur.detectedKey
+            detectedKey = cur.detectedKey,
+            sourceFormatLabel = cur.sourceFormatLabel
         )
     }
 

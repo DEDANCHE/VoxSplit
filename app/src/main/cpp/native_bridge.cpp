@@ -159,42 +159,94 @@ Java_com_dedanche_acapella_NativeEngine_mdxIstftChunk(
     return JNI_TRUE;
 }
 
+static std::vector<float> resampleCubicHermite(
+    const std::vector<float>& input,
+    int srcRate,
+    int dstRate
+) {
+    if (input.empty() || srcRate <= 0 || dstRate <= 0 || srcRate == dstRate) {
+        return input;
+    }
+    const size_t srcLen = input.size();
+    const double ratio = static_cast<double>(srcRate) / static_cast<double>(dstRate);
+    const size_t dstLen = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(srcLen) / ratio)));
+    std::vector<float> out(dstLen, 0.0f);
+
+    auto sampleAt = [&](ptrdiff_t idx) -> float {
+        const ptrdiff_t clamped = std::clamp<ptrdiff_t>(idx, 0, static_cast<ptrdiff_t>(srcLen) - 1);
+        const float v = input[static_cast<size_t>(clamped)];
+        return std::isfinite(v) ? v : 0.0f;
+    };
+
+    for (size_t i = 0; i < dstLen; ++i) {
+        const double pos = static_cast<double>(i) * ratio;
+        const ptrdiff_t idx = static_cast<ptrdiff_t>(std::floor(pos));
+        const float t = static_cast<float>(pos - static_cast<double>(idx));
+
+        const float y0 = sampleAt(idx - 1);
+        const float y1 = sampleAt(idx);
+        const float y2 = sampleAt(idx + 1);
+        const float y3 = sampleAt(idx + 2);
+
+        const float a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+        const float a1 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        const float a2 = -0.5f * y0 + 0.5f * y2;
+        const float a3 = y1;
+        out[i] = ((a0 * t + a1) * t + a2) * t + a3;
+    }
+    return out;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_dedanche_acapella_NativeEngine_postProcessAndExportWav(
     JNIEnv* env,
     jobject,
     jfloatArray jLeft,
     jfloatArray jRight,
-    jint sampleRate,
+    jint inputSampleRate,
+    jint targetSampleRate,
+    jint primaryBits,
     jboolean hp80Hz,
-    jstring jOutPath16,
-    jstring jOutPath24
+    jstring jOutPathPrimary,
+    jstring jOutPathSecondary24
 ) {
-    if (sampleRate <= 0 || !jOutPath16) return JNI_FALSE;
+    if (inputSampleRate <= 0 || targetSampleRate <= 0 || !jOutPathPrimary) return JNI_FALSE;
     std::vector<float> left = jfloatArrayToVector(env, jLeft);
     std::vector<float> right = jfloatArrayToVector(env, jRight);
+    const size_t rawFrames = std::min(left.size(), right.size());
+    if (rawFrames == 0) return JNI_FALSE;
+    left.resize(rawFrames);
+    right.resize(rawFrames);
+
+    if (inputSampleRate != targetSampleRate) {
+        left = resampleCubicHermite(left, static_cast<int>(inputSampleRate), static_cast<int>(targetSampleRate));
+        right = resampleCubicHermite(right, static_cast<int>(inputSampleRate), static_cast<int>(targetSampleRate));
+    }
+
     const size_t frames = std::min(left.size(), right.size());
-    if (frames == 0) return JNI_FALSE;
     left.resize(frames);
     right.resize(frames);
 
     if (hp80Hz == JNI_TRUE) {
-        voxsplit::HighPass80Hz hpL(static_cast<float>(sampleRate));
-        voxsplit::HighPass80Hz hpR(static_cast<float>(sampleRate));
+        voxsplit::HighPass80Hz hpL(static_cast<float>(targetSampleRate));
+        voxsplit::HighPass80Hz hpR(static_cast<float>(targetSampleRate));
         for (size_t i = 0; i < frames; ++i) {
             left[i] = hpL.process(left[i]);
             right[i] = hpR.process(right[i]);
         }
     }
 
-    const std::string out16 = jstringToUtf8(env, jOutPath16);
-    if (out16.empty() || !voxsplit::writeWavPcm(out16, left, right, static_cast<uint32_t>(sampleRate), 16)) {
+    const uint16_t bits = (primaryBits >= 24) ? 24u : 16u;
+    const std::string outPrimary = jstringToUtf8(env, jOutPathPrimary);
+    if (outPrimary.empty() ||
+        !voxsplit::writeWavPcm(outPrimary, left, right, static_cast<uint32_t>(targetSampleRate), bits)) {
         return JNI_FALSE;
     }
 
-    if (jOutPath24) {
-        const std::string out24 = jstringToUtf8(env, jOutPath24);
-        if (!out24.empty() && !voxsplit::writeWavPcm(out24, left, right, static_cast<uint32_t>(sampleRate), 24)) {
+    if (jOutPathSecondary24) {
+        const std::string out24 = jstringToUtf8(env, jOutPathSecondary24);
+        if (!out24.empty() &&
+            !voxsplit::writeWavPcm(out24, left, right, static_cast<uint32_t>(targetSampleRate), 24u)) {
             return JNI_FALSE;
         }
     }

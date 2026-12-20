@@ -37,10 +37,12 @@ object NativeEngine {
     external fun postProcessAndExportWav(
         left: FloatArray,
         right: FloatArray,
-        sampleRate: Int,
+        inputSampleRate: Int,
+        targetSampleRate: Int,
+        primaryBits: Int,
         hp80Hz: Boolean,
-        outPath16: String,
-        outPath24: String?
+        outPathPrimary: String,
+        outPathSecondary24: String?
     ): Boolean
 
     external fun extractVocalsPlanar(

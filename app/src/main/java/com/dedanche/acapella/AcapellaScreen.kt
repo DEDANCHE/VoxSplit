@@ -44,6 +44,7 @@ data class AcapellaUiState(
     val selectedModelName: String? = null,
     val detectedBpm: Float? = null,
     val detectedKey: String? = null,
+    val sourceFormatLabel: String? = null,
     val lastOutputPath: String? = null,
     val lastMaster24Path: String? = null,
     val activePreviewSlot: PreviewSlot = PreviewSlot.NONE,
@@ -93,7 +94,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.2",
+                text = "VOXSPLIT P8P // v1.0.3",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -153,13 +154,16 @@ fun AcapellaScreen(
                 )
             }
             if ((state.detectedBpm != null && state.detectedBpm > 0f) ||
-                (!state.detectedKey.isNullOrBlank() && state.detectedKey != "N/A")
+                (!state.detectedKey.isNullOrBlank() && state.detectedKey != "N/A") ||
+                !state.sourceFormatLabel.isNullOrBlank()
             ) {
-                val bpmStr = state.detectedBpm?.takeIf { it > 0f }
-                    ?.let { "${kotlin.math.round(it).toInt()} BPM" } ?: "-- BPM"
-                val keyStr = state.detectedKey?.takeIf { it.isNotBlank() && it != "N/A" } ?: "--"
+                val badge = buildList {
+                    if (!state.sourceFormatLabel.isNullOrBlank()) add("SRC: ${state.sourceFormatLabel}")
+                    state.detectedBpm?.takeIf { it > 0f }?.let { add("${kotlin.math.round(it).toInt()} BPM") }
+                    state.detectedKey?.takeIf { it.isNotBlank() && it != "N/A" }?.let { add("KEY: $it") }
+                }.joinToString("  |  ")
                 Text(
-                    text = "BPM: $bpmStr  |  KEY: $keyStr",
+                    text = badge,
                     color = accent,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
@@ -271,8 +275,9 @@ fun AcapellaScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val primaryLabel = state.sourceFormatLabel?.replace(" ", "") ?: "STEM"
                 PreviewSlotButton(
-                    label = if (playing16) "STOP 16B" else "A: 16B/48K",
+                    label = if (playing16) "STOP A" else "A: $primaryLabel",
                     enabled = !state.isRunning && !state.isPreviewPreparing && state.lastOutputPath != null,
                     active = playing16,
                     border = borderColor,

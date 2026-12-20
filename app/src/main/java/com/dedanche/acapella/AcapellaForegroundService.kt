@@ -138,7 +138,7 @@ class AcapellaForegroundService : Service() {
                 val detectedKey = runCatching {
                     NativeEngine.analyzeKey(monoMix, decoded.sampleRate)
                 }.getOrDefault("N/A")
-                ServiceStatusBus.setAnalysis(detectedBpm, detectedKey)
+                ServiceStatusBus.setAnalysis(detectedBpm, detectedKey, decoded.sourceFormatLabel)
 
                 val separated = MdxVocalSeparator.separate(
                     context = this@AcapellaForegroundService,
@@ -160,6 +160,15 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
+                val targetSampleRate = decoded.sourceSampleRate.coerceIn(8000, 192000)
+                val primaryBits = if (decoded.sourceBitDepth >= 24) 24 else 16
+                val exportExtra24 = export24b && primaryBits == 16
+                val khzTag = if (targetSampleRate % 1000 == 0) {
+                    "${targetSampleRate / 1000}k"
+                } else {
+                    String.format(java.util.Locale.US, "%.1fk", targetSampleRate / 1000.0)
+                }
+
                 val bpmTag = if (detectedBpm > 0f) "_${kotlin.math.round(detectedBpm).toInt()}bpm" else ""
                 val keyTag = if (detectedKey.isNotBlank() && detectedKey != "N/A") {
                     "_" + detectedKey.replace("#", "s")
@@ -167,34 +176,36 @@ class AcapellaForegroundService : Service() {
                     ""
                 }
                 val filePrefix = "${safeBaseName}${bpmTag}${keyTag}"
-                val tmp16 = File(outputDir, "${filePrefix}_vocals_16b.wav.tmp")
-                val out16 = File(outputDir, "${filePrefix}_vocals_16b.wav")
-                pendingTemps += tmp16
+                val tmpPrimary = File(outputDir, "${filePrefix}_vocals_${primaryBits}b${khzTag}.wav.tmp")
+                val outPrimary = File(outputDir, "${filePrefix}_vocals_${primaryBits}b${khzTag}.wav")
+                pendingTemps += tmpPrimary
 
-                val tmp24 = if (export24b) File(outputDir, "${filePrefix}_vocals_24b.wav.tmp") else null
-                val target24 = if (export24b) File(outputDir, "${filePrefix}_vocals_24b.wav") else null
+                val tmp24 = if (exportExtra24) File(outputDir, "${filePrefix}_vocals_24b${khzTag}.wav.tmp") else null
+                val target24 = if (exportExtra24) File(outputDir, "${filePrefix}_vocals_24b${khzTag}.wav") else null
                 if (tmp24 != null) pendingTemps += tmp24
 
-                ServiceStatusBus.setProgress(95, "EXPORT WAV…")
-                updateNotification("EXPORT WAV…", 95, indeterminate = true)
+                ServiceStatusBus.setProgress(95, "EXPORT ${decoded.sourceFormatLabel}…")
+                updateNotification("EXPORT ${decoded.sourceFormatLabel}…", 95, indeterminate = true)
 
                 val exported = NativeEngine.postProcessAndExportWav(
                     left = separated.left,
                     right = separated.right,
-                    sampleRate = separated.sampleRate,
+                    inputSampleRate = separated.sampleRate,
+                    targetSampleRate = targetSampleRate,
+                    primaryBits = primaryBits,
                     hp80Hz = hp80Hz,
-                    outPath16 = tmp16.absolutePath,
-                    outPath24 = tmp24?.absolutePath
+                    outPathPrimary = tmpPrimary.absolutePath,
+                    outPathSecondary24 = tmp24?.absolutePath
                 )
                 if (!exported) {
                     ServiceStatusBus.setError("ÉCHEC EXPORT WAV")
                     return@launch
                 }
 
-                if (promoteAtomic(tmp16, out16)) {
-                    pendingTemps.remove(tmp16)
-                    promotedOut16 = out16
-                    publishedUri16 = MediaStoreExporter.publishWav(this@AcapellaForegroundService, out16)
+                if (promoteAtomic(tmpPrimary, outPrimary)) {
+                    pendingTemps.remove(tmpPrimary)
+                    promotedOut16 = outPrimary
+                    publishedUri16 = MediaStoreExporter.publishWav(this@AcapellaForegroundService, outPrimary)
                 }
 
                 var out24: File? = null
