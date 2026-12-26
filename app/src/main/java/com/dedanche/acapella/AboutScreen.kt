@@ -76,7 +76,7 @@ fun AboutScreen(
             borderColor = borderColor,
             fg = fg,
             lines = listOf(
-                "VoxSplitP8P v1.0.7",
+                "VoxSplitP8P v1.0.8",
                 "Auteur : André (DEDANCHE)",
                 "Licence : GNU GPL-3.0",
                 "VIBECODED WITH GEMINI",
@@ -115,10 +115,10 @@ fun AboutScreen(
             borderColor = borderColor,
             fg = fg,
             lines = listOf(
-                "• STFT / iSTFT mixte-radix Cooley-Tukey (n_fft=7680)",
-                "• Profils tonaux Krumhansl-Schmuckler (détection tonalité)",
-                "• Autocorrélation onset d'énergie (détection BPM)",
-                "• Filtre passe-haut RC 80 Hz & export WAV PCM 16/24-bit"
+                "• STFT / iSTFT Stockham mixte-radix cachée (n_fft=6144/7680)",
+                "• Goertzel fenêtré Hann C2–B5 + Krumhansl-Schmuckler (Key)",
+                "• Détecteur BPM 2 bandes percussives + peigne & prior Ellis",
+                "• Rééchantillonnage cubique Hermite & export WAV 16/24-bit"
             )
         )
 

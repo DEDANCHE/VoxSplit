@@ -336,16 +336,8 @@ object AudioDecoder {
 
             val ratio = preservedSampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
             val targetFrames = (totalFrames / ratio).roundToInt().coerceAtLeast(1)
-            val resLeft = FloatArray(targetFrames)
-            val resRight = FloatArray(targetFrames)
-            for (i in 0 until targetFrames) {
-                val srcPos = i * ratio
-                val idx0 = srcPos.toInt().coerceIn(0, totalFrames - 1)
-                val idx1 = (idx0 + 1).coerceAtMost(totalFrames - 1)
-                val frac = (srcPos - idx0).toFloat()
-                resLeft[i] = rawLeft[idx0] + (rawLeft[idx1] - rawLeft[idx0]) * frac
-                resRight[i] = rawRight[idx0] + (rawRight[idx1] - rawRight[idx0]) * frac
-            }
+            val resLeft = resampleCubicHermite(rawLeft, totalFrames, targetFrames, ratio)
+            val resRight = resampleCubicHermite(rawRight, totalFrames, targetFrames, ratio)
             return DecodedStereoAudio(
                 left = resLeft,
                 right = resRight,
@@ -360,5 +352,32 @@ object AudioDecoder {
             runCatching { codec?.release() }
             runCatching { extractor.release() }
         }
+    }
+
+    private fun resampleCubicHermite(
+        src: FloatArray,
+        srcLen: Int,
+        dstLen: Int,
+        ratio: Double
+    ): FloatArray {
+        val out = FloatArray(dstLen)
+        val last = srcLen - 1
+        for (i in 0 until dstLen) {
+            val pos = i * ratio
+            val idx = kotlin.math.floor(pos).toInt()
+            val t = (pos - idx).toFloat()
+
+            val y0 = src[(idx - 1).coerceIn(0, last)]
+            val y1 = src[idx.coerceIn(0, last)]
+            val y2 = src[(idx + 1).coerceIn(0, last)]
+            val y3 = src[(idx + 2).coerceIn(0, last)]
+
+            val a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3
+            val a1 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3
+            val a2 = -0.5f * y0 + 0.5f * y2
+            val a3 = y1
+            out[i] = ((a0 * t + a1) * t + a2) * t + a3
+        }
+        return out
     }
 }

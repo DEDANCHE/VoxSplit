@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Tag de release GitHub (ex: v1.0.7)'
+        description: 'Tag de release GitHub (ex: v1.0.8)'
         required: true
         type: string
-        default: v1.0.7
+        default: v1.0.8
       model_preset:
         description: 'Modèle vocal à intégrer dans l APK'
         required: true

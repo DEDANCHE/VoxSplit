@@ -16,9 +16,9 @@ class AudioPreviewPlayer {
     fun playUriAsync(
         context: Context,
         uri: Uri,
-        onPrepared: (sessionId: Long) -> Unit,
-        onStateChange: (sessionId: Long, playing: Boolean) -> Unit
-    ): Long {
+        onPrepared: () -> Unit,
+        onStopped: () -> Unit
+    ): Boolean {
         stop()
         val sessionId = sessionCounter.incrementAndGet()
         val mp = MediaPlayer()
@@ -43,31 +43,28 @@ class AudioPreviewPlayer {
                 }
                 runCatching {
                     playerInstance.start()
-                    onPrepared(sessionId)
+                    onPrepared()
                 }.onFailure {
-                    releaseCurrent(expectedSessionId = sessionId)
-                    onStateChange(sessionId, false)
+                    if (releaseIfCurrent(sessionId)) onStopped()
                 }
             }
             mp.setOnCompletionListener {
-                releaseCurrent(expectedSessionId = sessionId)
-                onStateChange(sessionId, false)
+                if (releaseIfCurrent(sessionId)) onStopped()
             }
             mp.setOnErrorListener { _, _, _ ->
-                releaseCurrent(expectedSessionId = sessionId)
-                onStateChange(sessionId, false)
+                if (releaseIfCurrent(sessionId)) onStopped()
                 true
             }
             mp.prepareAsync()
         }
 
         if (started.isFailure) {
-            releaseCurrent(expectedSessionId = sessionId)
+            releaseIfCurrent(sessionId)
             safeRelease(mp)
-            onStateChange(sessionId, false)
-            return 0L
+            onStopped()
+            return false
         }
-        return sessionId
+        return true
     }
 
     fun stop() {
@@ -80,24 +77,22 @@ class AudioPreviewPlayer {
         if (toRelease != null) safeRelease(toRelease)
     }
 
-    fun isPlaying(sessionId: Long): Boolean = synchronized(lock) {
-        sessionId != 0L && sessionId == activeSessionId &&
-            runCatching { player?.isPlaying == true }.getOrDefault(false)
+    fun isPlaying(): Boolean = synchronized(lock) {
+        activeSessionId != 0L && runCatching { player?.isPlaying == true }.getOrDefault(false)
     }
 
-    private fun releaseCurrent(expectedSessionId: Long?) {
+    private fun releaseIfCurrent(expectedSessionId: Long): Boolean {
         val toRelease = synchronized(lock) {
-            if (expectedSessionId != null && expectedSessionId != activeSessionId) {
-                return
+            if (expectedSessionId != activeSessionId) {
+                return false
             }
             val current = player
             player = null
-            if (expectedSessionId != null) {
-                activeSessionId = 0L
-            }
+            activeSessionId = 0L
             current
         }
         if (toRelease != null) safeRelease(toRelease)
+        return true
     }
 
     private fun safeRelease(mp: MediaPlayer) {

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,8 @@ class AcapellaForegroundService : Service() {
         }
 
         if (activeJob?.isActive == true) {
+            val cur = ServiceStatusBus.state.value
+            startForegroundWithType(buildNotification(cur.statusText, cur.progressPct, indeterminate = false))
             return START_NOT_STICKY
         }
 
@@ -165,6 +168,7 @@ class AcapellaForegroundService : Service() {
                     audio = decoded,
                     intraThreads = intraThreads,
                     overlapMargin = overlapMargin,
+                    params = MdxParams.forModelPath(resolvedModelPath),
                     isCancelled = { cancelRequested.get() },
                     onProgress = { pct, status, liveThermal ->
                         ServiceStatusBus.setProgress(pct, status, liveThermal)
@@ -245,8 +249,9 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
+                val actualName = queryCreatedDisplayName(savedUri) ?: finalName
                 ServiceStatusBus.setCompleted(
-                    outputName = finalName,
+                    outputName = actualName,
                     outputUri = savedUri,
                     savedLocationLabel = savedLabel,
                     bpm = detectedBpm,
@@ -277,6 +282,18 @@ class AcapellaForegroundService : Service() {
         serviceJob.cancel()
         super.onDestroy()
     }
+
+    private fun queryCreatedDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+    }.getOrNull()
 
     private fun sanitizeBaseName(rawName: String?): String {
         val noExt = rawName?.substringBeforeLast('.')?.trim().orEmpty()

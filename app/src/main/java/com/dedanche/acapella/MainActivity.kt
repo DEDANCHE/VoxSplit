@@ -27,7 +27,6 @@ class MainActivity : ComponentActivity() {
     private val previewPlayer = AudioPreviewPlayer()
     private var isPreviewPlaying by mutableStateOf(false)
     private var isPreviewPreparing by mutableStateOf(false)
-    private var activePreviewSessionId = 0L
 
     private var selectedAudioUri by mutableStateOf<Uri?>(null)
     private var selectedAudioName by mutableStateOf<String?>(null)
@@ -322,35 +321,29 @@ class MainActivity : ComponentActivity() {
     private fun togglePreview(uri: Uri?) {
         val targetUri = uri ?: return
         if (isPreviewPreparing) return
-        if (isPreviewPlaying && previewPlayer.isPlaying(activePreviewSessionId)) {
+        if (isPreviewPlaying && previewPlayer.isPlaying()) {
             stopPreview()
             return
         }
         stopPreview()
         isPreviewPreparing = true
-        val startedId = previewPlayer.playUriAsync(
+        val ok = previewPlayer.playUriAsync(
             context = this,
             uri = targetUri,
-            onPrepared = { sid ->
+            onPrepared = {
                 runOnUiThread {
-                    if (sid == activePreviewSessionId) {
-                        isPreviewPreparing = false
-                        isPreviewPlaying = true
-                    }
+                    isPreviewPreparing = false
+                    isPreviewPlaying = true
                 }
             },
-            onStateChange = { sid, playing ->
+            onStopped = {
                 runOnUiThread {
-                    if (sid == activePreviewSessionId && !playing) {
-                        isPreviewPreparing = false
-                        isPreviewPlaying = false
-                        activePreviewSessionId = 0L
-                    }
+                    isPreviewPreparing = false
+                    isPreviewPlaying = false
                 }
             }
         )
-        activePreviewSessionId = startedId
-        if (startedId == 0L) {
+        if (!ok) {
             isPreviewPreparing = false
             isPreviewPlaying = false
         }
@@ -358,7 +351,6 @@ class MainActivity : ComponentActivity() {
 
     private fun stopPreview() {
         previewPlayer.stop()
-        activePreviewSessionId = 0L
         isPreviewPreparing = false
         isPreviewPlaying = false
     }

@@ -6,6 +6,7 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.os.SystemClock
+import java.io.File
 import java.nio.FloatBuffer
 import kotlin.math.ceil
 import kotlin.math.max
@@ -23,7 +24,25 @@ data class MdxParams(
     val dimF: Int = 3072,
     val dimT: Int = 256,
     val compensate: Float = 1.009f
-)
+) {
+    companion object {
+        fun forModelPath(modelPath: String): MdxParams {
+            val name = File(modelPath).name.lowercase()
+            return when {
+                name.contains("kim_vocal_2") -> MdxParams(
+                    nFft = 7680, hopLength = 1024, dimF = 3072, dimT = 256, compensate = 1.009f
+                )
+                name.contains("voc_ft") || name.contains("inst_hq") -> MdxParams(
+                    nFft = 6144, hopLength = 1024, dimF = 3072, dimT = 256, compensate = 1.035f
+                )
+                name.contains("mdxnet_main") || name.contains("main") -> MdxParams(
+                    nFft = 6144, hopLength = 1024, dimF = 2048, dimT = 256, compensate = 1.035f
+                )
+                else -> MdxParams()
+            }
+        }
+    }
+}
 
 object MdxVocalSeparator {
     fun separate(
@@ -32,7 +51,7 @@ object MdxVocalSeparator {
         audio: DecodedStereoAudio,
         intraThreads: Int,
         overlapMargin: Int = 8192,
-        params: MdxParams = MdxParams(),
+        params: MdxParams = MdxParams.forModelPath(modelPath),
         isCancelled: () -> Boolean,
         onProgress: (pct: Int, status: String, thermalLabel: String) -> Unit
     ): SeparationResult? {
@@ -72,11 +91,18 @@ object MdxVocalSeparator {
                 val stepSamples = max(hop, chunkSamples - 2 * margin)
 
                 val totalSamples = min(audio.left.size, audio.right.size)
+                if (totalSamples <= 0) return null
+
                 val outLeft = FloatArray(totalSamples)
                 val outRight = FloatArray(totalSamples)
                 val weightSum = FloatArray(totalSamples)
 
-                val numChunks = max(1, ceil(totalSamples.toDouble() / stepSamples.toDouble()).toInt())
+                val numChunks = if (totalSamples <= chunkSamples) {
+                    1
+                } else {
+                    1 + ceil((totalSamples - chunkSamples).toDouble() / stepSamples.toDouble()).toInt()
+                }
+
                 val chunkL = FloatArray(chunkSamples)
                 val chunkR = FloatArray(chunkSamples)
                 val sepL = FloatArray(chunkSamples)
@@ -85,11 +111,17 @@ object MdxVocalSeparator {
                 val outSpec = FloatArray(expectedSpecSize)
                 val inputShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
                 val startMs = SystemClock.elapsedRealtime()
+                var prevEnd = 0
 
                 for (c in 0 until numChunks) {
                     if (isCancelled()) return null
 
-                    val start = c * stepSamples
+                    // Anchor the final chunk at totalSamples - chunkSamples so MDX-Net always sees a full window
+                    val start = when {
+                        numChunks == 1 -> 0
+                        c == numChunks - 1 -> (totalSamples - chunkSamples).coerceAtLeast(0)
+                        else -> c * stepSamples
+                    }
                     val copyLen = min(chunkSamples, totalSamples - start)
                     chunkL.fill(0f)
                     chunkR.fill(0f)
@@ -120,14 +152,16 @@ object MdxVocalSeparator {
                     val istftOk = NativeEngine.mdxIstftChunk(outSpec, nFft, hop, dimF, dimT, sepL, sepR)
                     if (!istftOk) return null
 
-                    val fadeLen = if (numChunks > 1) margin else 0
+                    val leadFadeLen = if (c > 0) min(margin, (prevEnd - start).coerceAtLeast(0)) else 0
+                    val trailFadeLen = if (c < numChunks - 1) min(margin, copyLen) else 0
+
                     for (i in 0 until copyLen) {
                         var w = 1.0f
-                        if (c > 0 && i < fadeLen) {
-                            w = i.toFloat() / fadeLen.toFloat()
+                        if (leadFadeLen > 0 && i < leadFadeLen) {
+                            w = (i + 1).toFloat() / (leadFadeLen + 1).toFloat()
                         }
-                        if (c < numChunks - 1 && i >= copyLen - fadeLen && fadeLen > 0) {
-                            val tail = (copyLen - 1 - i).toFloat() / fadeLen.toFloat()
+                        if (trailFadeLen > 0 && i >= copyLen - trailFadeLen) {
+                            val tail = (copyLen - i).toFloat() / (trailFadeLen + 1).toFloat()
                             w = min(w, tail.coerceIn(0f, 1f))
                         }
                         val dstIdx = start + i
@@ -135,6 +169,7 @@ object MdxVocalSeparator {
                         outRight[dstIdx] += sepR[i] * params.compensate * w
                         weightSum[dstIdx] += w
                     }
+                    prevEnd = start + copyLen
 
                     val done = c + 1
                     val elapsedMs = SystemClock.elapsedRealtime() - startMs
