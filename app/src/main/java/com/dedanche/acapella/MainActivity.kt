@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
 
     private var selectedAudioUri by mutableStateOf<Uri?>(null)
     private var selectedAudioName by mutableStateOf<String?>(null)
+    private var selectedAudioDurationSec by mutableStateOf<Int?>(null)
     private var selectedOutputTreeUri by mutableStateOf<String?>(null)
     private var selectedOutputLabel by mutableStateOf<String?>(null)
     private var selectedModelPath by mutableStateOf<String?>(null)
@@ -52,7 +53,16 @@ class MainActivity : ComponentActivity() {
             }
             selectedAudioUri = uri
             selectedAudioName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "audio"
+            selectedAudioDurationSec = null
             ServiceStatusBus.resetIdle()
+            lifecycleScope.launch {
+                val durationSec = withContext(Dispatchers.IO) {
+                    AudioDecoder.probeDurationSec(this@MainActivity, uri)
+                }
+                if (selectedAudioUri == uri) {
+                    selectedAudioDurationSec = durationSec
+                }
+            }
         }
 
     private val folderPickerLauncher =
@@ -143,6 +153,7 @@ class MainActivity : ComponentActivity() {
                 detectedBpm = runState.detectedBpm,
                 detectedKey = runState.detectedKey,
                 sourceFormatLabel = runState.sourceFormatLabel,
+                sourceDurationSec = runState.sourceDurationSec ?: selectedAudioDurationSec,
                 lastOutputName = runState.lastOutputName,
                 lastInstName = runState.lastInstName,
                 activePreview = activePreview,
@@ -260,6 +271,9 @@ class MainActivity : ComponentActivity() {
             selectedModelPath?.let { putExtra(AcapellaForegroundService.EXTRA_MODEL_PATH, it) }
             selectedAudioUri?.let { putExtra(AcapellaForegroundService.EXTRA_INPUT_URI, it.toString()) }
             selectedAudioName?.let { putExtra(AcapellaForegroundService.EXTRA_AUDIO_NAME, it) }
+            selectedAudioDurationSec?.let {
+                putExtra(AcapellaForegroundService.EXTRA_AUDIO_DURATION_SEC, it)
+            }
             selectedOutputTreeUri?.let { putExtra(AcapellaForegroundService.EXTRA_OUTPUT_TREE_URI, it) }
             selectedOutputLabel?.let { putExtra(AcapellaForegroundService.EXTRA_OUTPUT_TREE_LABEL, it) }
         }

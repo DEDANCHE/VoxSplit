@@ -5,9 +5,11 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import java.nio.ByteOrder
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class DecodedStereoAudio(
@@ -17,6 +19,13 @@ data class DecodedStereoAudio(
     val sourceSampleRate: Int = sampleRate,
     val sourceBitDepth: Int = 16
 ) {
+    val durationSec: Int
+        get() = if (sampleRate > 0) {
+            (min(left.size, right.size).toDouble() / sampleRate.toDouble()).roundToInt()
+        } else {
+            0
+        }
+
     val sourceFormatLabel: String
         get() {
             val khz = if (sourceSampleRate % 1000 == 0) {
@@ -31,6 +40,47 @@ data class DecodedStereoAudio(
 object AudioDecoder {
     const val TARGET_SAMPLE_RATE = 44100
     private const val TIMEOUT_US = 10_000L
+
+    fun probeDurationSec(context: Context, uri: Uri): Int? {
+        val retriever = MediaMetadataRetriever()
+        val fromRetriever = try {
+            retriever.setDataSource(context, uri)
+            val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+            if (ms != null && ms > 0L) {
+                ((ms + 500L) / 1000L).toInt().coerceAtLeast(1)
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+        if (fromRetriever != null) return fromRetriever
+
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, uri, null)
+            var found: Int? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/") && fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                    val us = fmt.getLong(MediaFormat.KEY_DURATION)
+                    if (us > 0L) {
+                        found = ((us + 500_000L) / 1_000_000L).toInt().coerceAtLeast(1)
+                    }
+                    break
+                }
+            }
+            found
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
 
     private fun probeHeaderBitDepth(context: Context, uri: Uri): Int? = runCatching {
         val header = ByteArray(8192)

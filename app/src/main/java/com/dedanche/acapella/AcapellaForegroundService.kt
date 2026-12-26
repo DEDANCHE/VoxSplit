@@ -84,12 +84,18 @@ class AcapellaForegroundService : Service() {
         val modelPathExtra = intent?.getStringExtra(EXTRA_MODEL_PATH).orEmpty()
         val inputUriStr = intent?.getStringExtra(EXTRA_INPUT_URI).orEmpty()
         val audioName = intent?.getStringExtra(EXTRA_AUDIO_NAME)
+        val initialDurationSec = intent?.getIntExtra(EXTRA_AUDIO_DURATION_SEC, -1)?.takeIf { it > 0 }
         val outputTreeUriStr = intent?.getStringExtra(EXTRA_OUTPUT_TREE_URI).orEmpty()
         val outputTreeLabel = intent?.getStringExtra(EXTRA_OUTPUT_TREE_LABEL).orEmpty()
 
         val startMsg = "DÉMARRAGE (${intraThreads}T / $overlapLabel / ${thermal.label})…"
         startForegroundWithType(buildNotification(startMsg, 0, indeterminate = true))
-        ServiceStatusBus.setStarting(startMsg, audioName = audioName, thermalLabel = thermal.label)
+        ServiceStatusBus.setStarting(
+            startMsg,
+            audioName = audioName,
+            thermalLabel = thermal.label,
+            sourceDurationSec = initialDurationSec
+        )
 
         val wakeLock = runCatching {
             val pm = getSystemService(PowerManager::class.java)
@@ -175,7 +181,13 @@ class AcapellaForegroundService : Service() {
                 val detectedKey = runCatching {
                     NativeEngine.analyzeKey(monoMix, decoded.sampleRate)
                 }.getOrDefault("N/A")
-                ServiceStatusBus.setAnalysis(detectedBpm, detectedKey, decoded.sourceFormatLabel)
+                val decodedDurationSec = decoded.durationSec.takeIf { it > 0 } ?: initialDurationSec
+                ServiceStatusBus.setAnalysis(
+                    detectedBpm,
+                    detectedKey,
+                    decoded.sourceFormatLabel,
+                    decodedDurationSec
+                )
 
                 val separated = MdxVocalSeparator.separate(
                     context = this@AcapellaForegroundService,
@@ -470,6 +482,7 @@ class AcapellaForegroundService : Service() {
         const val EXTRA_MODEL_PATH = "model_path"
         const val EXTRA_INPUT_URI = "input_uri"
         const val EXTRA_AUDIO_NAME = "audio_name"
+        const val EXTRA_AUDIO_DURATION_SEC = "audio_duration_sec"
         const val EXTRA_OUTPUT_TREE_URI = "output_tree_uri"
         const val EXTRA_OUTPUT_TREE_LABEL = "output_tree_label"
     }

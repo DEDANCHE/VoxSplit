@@ -26,7 +26,8 @@ data class ServiceRunState(
     val savedLocationLabel: String? = null,
     val detectedBpm: Float? = null,
     val detectedKey: String? = null,
-    val sourceFormatLabel: String? = null
+    val sourceFormatLabel: String? = null,
+    val sourceDurationSec: Int? = null
 )
 
 object ServiceStatusBus {
@@ -42,7 +43,8 @@ object ServiceStatusBus {
     fun setStarting(
         status: String = "DÉMARRAGE…",
         audioName: String? = null,
-        thermalLabel: String? = null
+        thermalLabel: String? = null,
+        sourceDurationSec: Int? = null
     ) {
         _state.value = ServiceRunState(
             isRunning = true,
@@ -56,16 +58,23 @@ object ServiceStatusBus {
             jobStartElapsedMs = SystemClock.elapsedRealtime(),
             remainingUpdatedAtMs = null,
             elapsedSec = 0,
-            remainingSec = null
+            remainingSec = null,
+            sourceDurationSec = sourceDurationSec?.takeIf { it > 0 }
         )
     }
 
-    fun setAnalysis(bpm: Float, key: String, sourceFormatLabel: String? = null) {
+    fun setAnalysis(
+        bpm: Float,
+        key: String,
+        sourceFormatLabel: String? = null,
+        sourceDurationSec: Int? = null
+    ) {
         val cur = _state.value
         _state.value = cur.copy(
             detectedBpm = bpm.takeIf { it > 0f },
             detectedKey = key.takeIf { it.isNotBlank() && it != "N/A" },
-            sourceFormatLabel = sourceFormatLabel ?: cur.sourceFormatLabel
+            sourceFormatLabel = sourceFormatLabel ?: cur.sourceFormatLabel,
+            sourceDurationSec = sourceDurationSec?.takeIf { it > 0 } ?: cur.sourceDurationSec
         )
     }
 
@@ -130,7 +139,8 @@ object ServiceStatusBus {
             savedLocationLabel = savedLocationLabel,
             detectedBpm = finalBpm,
             detectedKey = finalKey,
-            sourceFormatLabel = cur.sourceFormatLabel
+            sourceFormatLabel = cur.sourceFormatLabel,
+            sourceDurationSec = cur.sourceDurationSec
         )
     }
 
@@ -149,7 +159,8 @@ object ServiceStatusBus {
             remainingSec = null,
             detectedBpm = cur.detectedBpm,
             detectedKey = cur.detectedKey,
-            sourceFormatLabel = cur.sourceFormatLabel
+            sourceFormatLabel = cur.sourceFormatLabel,
+            sourceDurationSec = cur.sourceDurationSec
         )
     }
 
@@ -173,7 +184,8 @@ object ServiceStatusBus {
             savedLocationLabel = cur.savedLocationLabel,
             detectedBpm = cur.detectedBpm,
             detectedKey = cur.detectedKey,
-            sourceFormatLabel = cur.sourceFormatLabel
+            sourceFormatLabel = cur.sourceFormatLabel,
+            sourceDurationSec = cur.sourceDurationSec
         )
     }
 }

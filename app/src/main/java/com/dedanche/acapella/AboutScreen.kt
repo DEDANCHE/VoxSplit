@@ -72,7 +72,7 @@ fun AboutScreen(
             title = "APPLICATION",
             fg = fg,
             lines = listOf(
-                "VoxSplitP8P v1.0.10",
+                "VoxSplitP8P v1.0.11",
                 "Auteur : André (DEDANCHE)",
                 "Licence : GNU GPL-3.0",
                 "VIBECODED WITH GEMINI",

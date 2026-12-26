@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,6 +61,7 @@ data class AcapellaUiState(
     val detectedBpm: Float? = null,
     val detectedKey: String? = null,
     val sourceFormatLabel: String? = null,
+    val sourceDurationSec: Int? = null,
     val lastOutputName: String? = null,
     val lastInstName: String? = null,
     val activePreview: ActivePreview = ActivePreview.NONE,
@@ -118,7 +120,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.10",
+                text = "VOXSPLIT P8P // v1.0.11",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -216,10 +218,12 @@ fun AcapellaScreen(
             }
             if ((state.detectedBpm != null && state.detectedBpm > 0f) ||
                 (!state.detectedKey.isNullOrBlank() && state.detectedKey != "N/A") ||
-                !state.sourceFormatLabel.isNullOrBlank()
+                !state.sourceFormatLabel.isNullOrBlank() ||
+                (state.sourceDurationSec != null && state.sourceDurationSec > 0)
             ) {
                 val badge = buildList {
                     if (!state.sourceFormatLabel.isNullOrBlank()) add("SRC: ${state.sourceFormatLabel}")
+                    state.sourceDurationSec?.takeIf { it > 0 }?.let { add("DUR: ${formatDuration(it)}") }
                     state.detectedBpm?.takeIf { it > 0f }?.let { add("${it.roundToInt()} BPM") }
                     state.detectedKey?.takeIf { it.isNotBlank() && it != "N/A" }?.let { add("KEY: $it") }
                 }.joinToString("  |  ")
@@ -240,6 +244,7 @@ fun AcapellaScreen(
             selected = state.selectedAudioName != null,
             enabled = !state.isRunning,
             fg = fg,
+            trailingTag = state.sourceDurationSec?.takeIf { it > 0 }?.let { formatDuration(it) },
             onClick = onPickAudio
         )
         PickerRow(
@@ -449,6 +454,7 @@ private fun PickerRow(
     selected: Boolean,
     enabled: Boolean,
     fg: Color,
+    trailingTag: String? = null,
     onClick: () -> Unit
 ) {
     Row(
@@ -476,10 +482,23 @@ private fun PickerRow(
             },
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
+            textAlign = TextAlign.End,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 8.dp)
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = 8.dp)
         )
+        if (!trailingTag.isNullOrBlank()) {
+            Text(
+                text = trailingTag,
+                color = if (enabled) fg.copy(alpha = 0.85f) else Color.DarkGray,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(start = 8.dp)
+            )
+        }
     }
 }
 

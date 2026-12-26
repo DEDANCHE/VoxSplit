@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.11] - 2026-12-26
+### Added
+- Display input audio track duration immediately upon selection (`MediaMetadataRetriever` with `MediaExtractor` fallback) and refine with exact decoded duration.
+- Added non-truncated `trailingTag` duration on the `AUDIO:` picker row and `DUR:` entry in the status info badge.
+
 ## [1.0.10] - 2026-12-26
 ### Added
 - Export dual vocals + phase-coherent instrumental (`mix - vocals`, without `hp80Hz` on instrumental) in exact original input format.
