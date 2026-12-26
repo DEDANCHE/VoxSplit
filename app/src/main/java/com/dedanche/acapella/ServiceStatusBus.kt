@@ -26,6 +26,12 @@ object ServiceStatusBus {
     private val _state = MutableStateFlow(ServiceRunState())
     val state: StateFlow<ServiceRunState> = _state.asStateFlow()
 
+    fun resetIdle() {
+        val cur = _state.value
+        if (cur.isRunning || cur.isCancelling) return
+        _state.value = ServiceRunState(liveThermalLabel = cur.liveThermalLabel)
+    }
+
     fun setStarting(
         status: String = "DÉMARRAGE…",
         audioName: String? = null,

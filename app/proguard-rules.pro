@@ -3,9 +3,6 @@
     native <methods>;
     <methods>;
 }
--keep interface com.dedanche.acapella.ProgressListener {
-    <methods>;
-}
 -keep class com.dedanche.acapella.ServiceStatusBus {
     <methods>;
 }

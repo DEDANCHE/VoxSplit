@@ -205,34 +205,82 @@ object AudioDecoder {
                             outBuf.limit(info.offset + info.size)
                             outBuf.order(ByteOrder.LITTLE_ENDIAN)
 
-                            val (lArr, rArr) = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                val floatCount = info.size / 4
-                                val frames = floatCount / srcChannels
-                                val l = FloatArray(frames)
-                                val r = FloatArray(frames)
-                                val fb = outBuf.asFloatBuffer()
-                                for (f in 0 until frames) {
-                                    val base = f * srcChannels
-                                    val lv = fb.get(base)
-                                    val rv = if (srcChannels > 1) fb.get(base + 1) else lv
-                                    l[f] = lv
-                                    r[f] = rv
+                            val (lArr, rArr) = when {
+                                pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> {
+                                    val floatCount = info.size / 4
+                                    val frames = floatCount / srcChannels
+                                    val l = FloatArray(frames)
+                                    val r = FloatArray(frames)
+                                    val fb = outBuf.asFloatBuffer()
+                                    for (f in 0 until frames) {
+                                        val base = f * srcChannels
+                                        val lv = fb.get(base)
+                                        val rv = if (srcChannels > 1) fb.get(base + 1) else lv
+                                        l[f] = lv
+                                        r[f] = rv
+                                    }
+                                    l to r
                                 }
-                                l to r
-                            } else {
-                                val shortCount = info.size / 2
-                                val frames = shortCount / srcChannels
-                                val l = FloatArray(frames)
-                                val r = FloatArray(frames)
-                                val sb = outBuf.asShortBuffer()
-                                for (f in 0 until frames) {
-                                    val base = f * srcChannels
-                                    val lv = sb.get(base) / 32768f
-                                    val rv = if (srcChannels > 1) sb.get(base + 1) / 32768f else lv
-                                    l[f] = lv
-                                    r[f] = rv
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                    pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                                    val bytesPerFrame = 3 * srcChannels
+                                    val frames = if (bytesPerFrame > 0) info.size / bytesPerFrame else 0
+                                    val l = FloatArray(frames)
+                                    val r = FloatArray(frames)
+                                    val basePos = outBuf.position()
+                                    for (f in 0 until frames) {
+                                        val pL = basePos + f * bytesPerFrame
+                                        val b0L = outBuf.get(pL).toInt() and 0xFF
+                                        val b1L = outBuf.get(pL + 1).toInt() and 0xFF
+                                        val b2L = outBuf.get(pL + 2).toInt() // sign-extended MSB
+                                        val sL = (b2L shl 16) or (b1L shl 8) or b0L
+                                        val lv = sL / 8388608f
+                                        val rv = if (srcChannels > 1) {
+                                            val pR = pL + 3
+                                            val b0R = outBuf.get(pR).toInt() and 0xFF
+                                            val b1R = outBuf.get(pR + 1).toInt() and 0xFF
+                                            val b2R = outBuf.get(pR + 2).toInt()
+                                            val sR = (b2R shl 16) or (b1R shl 8) or b0R
+                                            sR / 8388608f
+                                        } else {
+                                            lv
+                                        }
+                                        l[f] = lv
+                                        r[f] = rv
+                                    }
+                                    l to r
                                 }
-                                l to r
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                    pcmEncoding == AudioFormat.ENCODING_PCM_32BIT -> {
+                                    val intCount = info.size / 4
+                                    val frames = intCount / srcChannels
+                                    val l = FloatArray(frames)
+                                    val r = FloatArray(frames)
+                                    val ib = outBuf.asIntBuffer()
+                                    for (f in 0 until frames) {
+                                        val base = f * srcChannels
+                                        val lv = ib.get(base) / 2147483648f
+                                        val rv = if (srcChannels > 1) ib.get(base + 1) / 2147483648f else lv
+                                        l[f] = lv
+                                        r[f] = rv
+                                    }
+                                    l to r
+                                }
+                                else -> {
+                                    val shortCount = info.size / 2
+                                    val frames = shortCount / srcChannels
+                                    val l = FloatArray(frames)
+                                    val r = FloatArray(frames)
+                                    val sb = outBuf.asShortBuffer()
+                                    for (f in 0 until frames) {
+                                        val base = f * srcChannels
+                                        val lv = sb.get(base) / 32768f
+                                        val rv = if (srcChannels > 1) sb.get(base + 1) / 32768f else lv
+                                        l[f] = lv
+                                        r[f] = rv
+                                    }
+                                    l to r
+                                }
                             }
 
                             if (lArr.isNotEmpty()) {
@@ -270,6 +318,8 @@ object AudioDecoder {
                 System.arraycopy(r, 0, rawRight, offset, r.size)
                 offset += l.size
             }
+            leftChunks.clear()
+            rightChunks.clear()
 
             val preservedSampleRate = if (srcSampleRate > 0) srcSampleRate else TARGET_SAMPLE_RATE
             val preservedBitDepth = headerBitDepth ?: if (detectedHighBitDepth) 24 else 16

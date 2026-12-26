@@ -31,6 +31,7 @@ object MdxVocalSeparator {
         modelPath: String,
         audio: DecodedStereoAudio,
         intraThreads: Int,
+        overlapMargin: Int = 8192,
         params: MdxParams = MdxParams(),
         isCancelled: () -> Boolean,
         onProgress: (pct: Int, status: String, thermalLabel: String) -> Unit
@@ -66,8 +67,8 @@ object MdxVocalSeparator {
                 val nFft = params.nFft
                 val hop = params.hopLength
                 val chunkSamples = max(hop, (dimT - 1) * hop)
-                // ~0.18 s crossfade margin cuts chunk count ~30% vs 1.0 s while keeping clean seams
-                val margin = min(chunkSamples / 16, 8192)
+                // Controlled by OVERLAP selector: FAST (4096), BAL (8192), HIGH (16384)
+                val margin = min(chunkSamples / 8, overlapMargin.coerceIn(2048, 24576))
                 val stepSamples = max(hop, chunkSamples - 2 * margin)
 
                 val totalSamples = min(audio.left.size, audio.right.size)

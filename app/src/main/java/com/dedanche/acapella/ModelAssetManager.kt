@@ -30,7 +30,16 @@ object ModelAssetManager {
 
         val outDir = File(context.filesDir, ASSETS_SUBDIR).apply { mkdirs() }
         val dest = File(outDir, chosen)
-        if (dest.exists() && dest.length() > 1024L) {
+        val expectedLen = runCatching {
+            context.assets.openFd("$ASSETS_SUBDIR/$chosen").use { it.length }
+        }.getOrDefault(-1L)
+
+        val isUpToDate = if (expectedLen > 0L) {
+            dest.exists() && dest.length() == expectedLen
+        } else {
+            dest.exists() && dest.length() > 1024L
+        }
+        if (isUpToDate) {
             return BundledModel(dest.absolutePath, "$chosen (INTÉGRÉ)")
         }
 

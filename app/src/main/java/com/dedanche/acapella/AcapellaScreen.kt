@@ -32,7 +32,7 @@ data class AcapellaUiState(
     val prismMode: Boolean = false,
     val hp80Hz: Boolean = true,
     val intraThreads: Int = 5,
-    val chunkSec: Int = 8,
+    val overlapMode: Int = 1,
     val isRunning: Boolean = false,
     val isCancelling: Boolean = false,
     val isError: Boolean = false,
@@ -59,7 +59,7 @@ fun AcapellaScreen(
     onPickOutputFolder: () -> Unit = {},
     onPickModel: () -> Unit = {},
     onSelectThreads: (Int) -> Unit = {},
-    onSelectChunkSec: (Int) -> Unit = {},
+    onSelectOverlap: (Int) -> Unit = {},
     onToggleHp80Hz: () -> Unit = {},
     onTogglePrismMode: () -> Unit = {},
     onTogglePreview: () -> Unit = {},
@@ -93,7 +93,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.6",
+                text = "VOXSPLIT P8P // v1.0.7",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -219,20 +219,20 @@ fun AcapellaScreen(
             }
         }
 
-        SectionLabel("CHUNK", fg)
+        SectionLabel("OVERLAP / QUALITÉ", fg)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf(6, 8, 10).forEach { sec ->
+            listOf(0 to "FAST", 1 to "BAL", 2 to "HIGH").forEach { (mode, label) ->
                 ChipButton(
-                    label = "${sec}S",
-                    selected = state.chunkSec == sec,
+                    label = label,
+                    selected = state.overlapMode == mode,
                     enabled = !state.isRunning,
                     border = borderColor,
                     accent = accent,
                     fg = fg,
-                    onClick = { onSelectChunkSec(sec) },
+                    onClick = { onSelectOverlap(mode) },
                     modifier = Modifier.weight(1f)
                 )
             }

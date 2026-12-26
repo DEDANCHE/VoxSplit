@@ -89,13 +89,27 @@ inline bool writeWavPcm(
     const WavHeaderSpec spec{sampleRate, 2u, bitsPerSample};
     if (!writeWavHeader(out, spec, static_cast<uint32_t>(frames))) return false;
 
+    constexpr size_t kBufferCapacity = 64u * 1024u;
+    std::vector<char> buf;
+    buf.reserve(kBufferCapacity);
+
+    auto flushBuf = [&]() {
+        if (!buf.empty()) {
+            out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+            buf.clear();
+        }
+    };
+
     if (bitsPerSample == 16) {
         for (size_t i = 0; i < frames; ++i) {
             const float samples[2] = {sanitizeSample(left[i]), sanitizeSample(right[i])};
             for (float s : samples) {
-                const int32_t pcm = static_cast<int32_t>(std::lrintf(s * 32767.0f));
-                writeLe16(out, static_cast<uint16_t>(std::clamp(pcm, -32768, 32767)));
+                const int32_t pcm = std::clamp(static_cast<int32_t>(std::lrintf(s * 32767.0f)), -32768, 32767);
+                const uint16_t u = static_cast<uint16_t>(pcm);
+                buf.push_back(static_cast<char>(u & 0xFFu));
+                buf.push_back(static_cast<char>((u >> 8) & 0xFFu));
             }
+            if (buf.size() >= kBufferCapacity - 8u) flushBuf();
         }
     } else {
         for (size_t i = 0; i < frames; ++i) {
@@ -106,15 +120,14 @@ inline bool writeWavPcm(
                     -8388608,
                     8388607
                 );
-                const char b[3] = {
-                    static_cast<char>(pcm & 0xFF),
-                    static_cast<char>((pcm >> 8) & 0xFF),
-                    static_cast<char>((pcm >> 16) & 0xFF)
-                };
-                out.write(b, 3);
+                buf.push_back(static_cast<char>(pcm & 0xFF));
+                buf.push_back(static_cast<char>((pcm >> 8) & 0xFF));
+                buf.push_back(static_cast<char>((pcm >> 16) & 0xFF));
             }
+            if (buf.size() >= kBufferCapacity - 12u) flushBuf();
         }
     }
+    flushBuf();
     return static_cast<bool>(out);
 }
 

@@ -9,6 +9,9 @@
 
 namespace voxsplit {
 
+// Windowed Goertzel chroma + Krumhansl-Schmuckler key estimator.
+// Uses ~100 ms Hann-windowed frames across octaves 2..5 (C2..B5) so bass notes
+// contribute and slight tuning/pitch drift does not cause spectral leakage misses.
 inline std::string estimateKey(const std::vector<float>& mono, int sampleRate) {
     if (sampleRate <= 0 || mono.size() < static_cast<size_t>(sampleRate / 2)) {
         return "N/A";
@@ -27,32 +30,78 @@ inline std::string estimateKey(const std::vector<float>& mono, int sampleRate) {
         2.54f, 4.75f, 3.98f, 2.69f, 3.34f, 3.17f
     };
 
-    // Cap analysis length to ~15 seconds for speed
-    const size_t maxSamples = std::min(mono.size(), static_cast<size_t>(sampleRate) * 15u);
-    std::array<float, 12> chroma{};
-    constexpr double kPi = 3.14159265358979323846;
+    const size_t maxSamples = std::min(mono.size(), static_cast<size_t>(sampleRate) * 20u);
+    const size_t frameLen = std::min(
+        maxSamples,
+        std::clamp<size_t>(static_cast<size_t>(sampleRate / 10), 1024u, 4096u)
+    );
+    const size_t hopLen = std::max<size_t>(1, frameLen / 2);
 
-    // Goertzel energy across octaves 3..5 (C3..B5)
-    for (int octave = 3; octave <= 5; ++octave) {
+    constexpr double kTwoPi = 6.28318530717958647692;
+    std::vector<double> window(frameLen, 0.0);
+    for (size_t i = 0; i < frameLen; ++i) {
+        window[i] = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(frameLen)));
+    }
+
+    // Precompute Goertzel coefficients for octaves 2..5 (48 pitch bins)
+    struct BinSpec {
+        size_t pc;
+        double coeff;
+    };
+    std::vector<BinSpec> bins;
+    bins.reserve(48);
+    for (int octave = 2; octave <= 5; ++octave) {
         for (int pc = 0; pc < 12; ++pc) {
             const int midi = (octave + 1) * 12 + pc;
             const double freq = 440.0 * std::pow(2.0, (midi - 69) / 12.0);
             if (freq >= 0.45 * static_cast<double>(sampleRate)) continue;
+            const double omega = kTwoPi * freq / static_cast<double>(sampleRate);
+            bins.push_back(BinSpec{static_cast<size_t>(pc), 2.0 * std::cos(omega)});
+        }
+    }
+    if (bins.empty()) return "N/A";
 
-            const double omega = 2.0 * kPi * freq / static_cast<double>(sampleRate);
-            const double coeff = 2.0 * std::cos(omega);
+    std::array<double, 12> chromaRaw{};
+    std::vector<double> frame(frameLen, 0.0);
+    size_t frameCount = 0;
+
+    for (size_t start = 0; start + frameLen <= maxSamples; start += hopLen) {
+        double energy = 0.0;
+        for (size_t i = 0; i < frameLen; ++i) {
+            const float raw = mono[start + i];
+            const double clean = std::isfinite(raw) ? static_cast<double>(raw) : 0.0;
+            const double w = clean * window[i];
+            frame[i] = w;
+            energy += w * w;
+        }
+        if (energy <= 1e-10) continue;
+
+        for (const BinSpec& b : bins) {
             double q1 = 0.0;
             double q2 = 0.0;
-            for (size_t i = 0; i < maxSamples; ++i) {
-                const double q0 = coeff * q1 - q2 + static_cast<double>(mono[i]);
+            const double coeff = b.coeff;
+            for (size_t i = 0; i < frameLen; ++i) {
+                const double q0 = coeff * q1 - q2 + frame[i];
                 q2 = q1;
                 q1 = q0;
             }
             const double power = q1 * q1 + q2 * q2 - coeff * q1 * q2;
-            if (power > 0.0) {
-                chroma[static_cast<size_t>(pc)] += static_cast<float>(std::sqrt(power));
+            if (power > 0.0 && std::isfinite(power)) {
+                chromaRaw[b.pc] += std::sqrt(power);
             }
         }
+        ++frameCount;
+    }
+
+    if (frameCount == 0) return "N/A";
+
+    std::array<float, 12> chroma{};
+    double normSq = 0.0;
+    for (size_t i = 0; i < 12; ++i) normSq += chromaRaw[i] * chromaRaw[i];
+    if (normSq <= 1e-12) return "N/A";
+    const double invNorm = 1.0 / std::sqrt(normSq);
+    for (size_t i = 0; i < 12; ++i) {
+        chroma[i] = static_cast<float>(chromaRaw[i] * invNorm);
     }
 
     auto correlate = [](const std::array<float, 12>& a, const std::array<float, 12>& b, size_t shift) -> float {

@@ -20,27 +20,6 @@ static std::string jstringToUtf8(JNIEnv* env, jstring jstr) {
     return out;
 }
 
-static void emitProgress(JNIEnv* env, jobject listener, jint pct, const char* status) {
-    if (!listener || !status) return;
-    jclass cls = env->GetObjectClass(listener);
-    if (!cls) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return;
-    }
-    jmethodID method = env->GetMethodID(cls, "onProgress", "(ILjava/lang/String;)V");
-    if (method) {
-        jstring jstatus = env->NewStringUTF(status);
-        if (jstatus) {
-            env->CallVoidMethod(listener, method, pct, jstatus);
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            env->DeleteLocalRef(jstatus);
-        }
-    } else if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    }
-    env->DeleteLocalRef(cls);
-}
-
 static std::vector<float> jfloatArrayToVector(JNIEnv* env, jfloatArray arr) {
     if (!arr) return {};
     const jsize len = env->GetArrayLength(arr);
@@ -251,37 +230,4 @@ Java_com_dedanche_acapella_NativeEngine_postProcessAndExportWav(
         }
     }
     return JNI_TRUE;
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_dedanche_acapella_NativeEngine_extractVocalsPlanar(
-    JNIEnv* env, jobject,
-    jstring jModelPath,
-    jstring jOutputPath16,
-    jstring jOutputPath24,
-    jint /*chunkSec*/,
-    jint /*intraThreads*/,
-    jboolean /*hp80Hz*/,
-    jint /*moderatePauseMs*/,
-    jint /*severePauseMs*/,
-    jobject listener
-) {
-    gCancelled.store(false);
-
-    const std::string modelPath = jstringToUtf8(env, jModelPath);
-    const std::string out16Path = jstringToUtf8(env, jOutputPath16);
-    const std::string out24Path = jstringToUtf8(env, jOutputPath24);
-
-    if (modelPath.empty() || out16Path.empty()) {
-        emitProgress(env, listener, 0, "CHEMIN MODÈLE OU SORTIE INVALIDE");
-        return -1;
-    }
-
-    if (gCancelled.load()) {
-        return 1;
-    }
-
-    (void)out24Path;
-    emitProgress(env, listener, 0, "UTILISER MdxVocalSeparator (ORT JAVA)");
-    return -2;
 }

@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +60,17 @@ class AcapellaForegroundService : Service() {
         val thermal = ThermalMonitor.snapshot(this)
         val intraThreads = intent?.getIntExtra(EXTRA_INTRA_THREADS, topo.recommendedIntraThreads)
             ?.coerceIn(2, 6) ?: topo.recommendedIntraThreads
-        val chunkSec = intent?.getIntExtra(EXTRA_CHUNK_SEC, 8)?.coerceIn(6, 10) ?: 8
+        val overlapMode = intent?.getIntExtra(EXTRA_OVERLAP_MODE, 1)?.coerceIn(0, 2) ?: 1
+        val overlapMargin = when (overlapMode) {
+            0 -> 4096
+            2 -> 16384
+            else -> 8192
+        }
+        val overlapLabel = when (overlapMode) {
+            0 -> "FAST"
+            2 -> "HIGH"
+            else -> "BAL"
+        }
         val hp80Hz = intent?.getBooleanExtra(EXTRA_HP_80HZ, true) ?: true
         val modelPathExtra = intent?.getStringExtra(EXTRA_MODEL_PATH).orEmpty()
         val inputUriStr = intent?.getStringExtra(EXTRA_INPUT_URI).orEmpty()
@@ -67,9 +78,17 @@ class AcapellaForegroundService : Service() {
         val outputTreeUriStr = intent?.getStringExtra(EXTRA_OUTPUT_TREE_URI).orEmpty()
         val outputTreeLabel = intent?.getStringExtra(EXTRA_OUTPUT_TREE_LABEL).orEmpty()
 
-        val startMsg = "DÉMARRAGE (${intraThreads}T / ${chunkSec}S / ${thermal.label})…"
+        val startMsg = "DÉMARRAGE (${intraThreads}T / $overlapLabel / ${thermal.label})…"
         startForegroundWithType(buildNotification(startMsg, 0, indeterminate = true))
         ServiceStatusBus.setStarting(startMsg, audioName = audioName, thermalLabel = thermal.label)
+
+        val wakeLock = runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VoxSplitP8P:Separation")?.apply {
+                setReferenceCounted(false)
+                acquire(30L * 60L * 1000L)
+            }
+        }.getOrNull()
 
         activeJob = serviceScope.launch {
             val workDir = File(cacheDir, "voxsplit_tmp").apply { mkdirs() }
@@ -145,6 +164,7 @@ class AcapellaForegroundService : Service() {
                     modelPath = resolvedModelPath,
                     audio = decoded,
                     intraThreads = intraThreads,
+                    overlapMargin = overlapMargin,
                     isCancelled = { cancelRequested.get() },
                     onProgress = { pct, status, liveThermal ->
                         ServiceStatusBus.setProgress(pct, status, liveThermal)
@@ -232,6 +252,8 @@ class AcapellaForegroundService : Service() {
                     bpm = detectedBpm,
                     key = detectedKey
                 )
+            } catch (_: OutOfMemoryError) {
+                ServiceStatusBus.setError("MÉMOIRE INSUFFISANTE (FICHIER TROP LONG)")
             } catch (_: CancellationException) {
                 ServiceStatusBus.setCancelled()
             } catch (_: UnsatisfiedLinkError) {
@@ -240,6 +262,7 @@ class AcapellaForegroundService : Service() {
                 ServiceStatusBus.setError(e.message ?: "ERREUR INCONNUE")
             } finally {
                 activeJob = null
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                 runCatching { tempWav?.delete() }
                 cleanupOrphanTemps(workDir)
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -296,10 +319,20 @@ class AcapellaForegroundService : Service() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            1,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("VoxSplitP8P")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(contentPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, progressPct.coerceIn(0, 100), indeterminate)
@@ -330,7 +363,7 @@ class AcapellaForegroundService : Service() {
 
         const val ACTION_STOP = "com.dedanche.acapella.ACTION_STOP"
         const val EXTRA_INTRA_THREADS = "intra_threads"
-        const val EXTRA_CHUNK_SEC = "chunk_sec"
+        const val EXTRA_OVERLAP_MODE = "overlap_mode"
         const val EXTRA_HP_80HZ = "hp_80hz"
         const val EXTRA_MODEL_PATH = "model_path"
         const val EXTRA_INPUT_URI = "input_uri"

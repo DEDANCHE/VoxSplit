@@ -5,6 +5,8 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -179,6 +181,27 @@ inline std::vector<double> buildPeriodicHannWindow(size_t nFft) {
     return win;
 }
 
+struct CachedMdxPlan {
+    size_t nFft;
+    MdxFftPlan plan;
+    std::vector<double> window;
+
+    explicit CachedMdxPlan(size_t n)
+        : nFft(n), plan(n), window(buildPeriodicHannWindow(n)) {}
+};
+
+// Reuses the FFT twiddle tables & Hann window across all chunks of a track.
+inline std::shared_ptr<const CachedMdxPlan> getCachedMdxPlan(size_t nFft) {
+    static std::mutex cacheMutex;
+    static std::shared_ptr<const CachedMdxPlan> cached;
+
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    if (!cached || cached->nFft != nFft) {
+        cached = std::make_shared<CachedMdxPlan>(nFft);
+    }
+    return cached;
+}
+
 // Output layout matches UVR/MDX-Net ONNX input: [4, dimF, dimT] flattened
 // channel 0 = L real, 1 = L imag, 2 = R real, 3 = R imag.
 inline std::vector<float> mdxStftStereo(
@@ -198,8 +221,9 @@ inline std::vector<float> mdxStftStereo(
 
     const size_t maxBins = std::min(dimF, nFft / 2 + 1);
     const size_t pad = nFft / 2;
-    const std::vector<double> win = buildPeriodicHannWindow(nFft);
-    const MdxFftPlan plan(nFft);
+    const auto cached = getCachedMdxPlan(nFft);
+    const std::vector<double>& win = cached->window;
+    const MdxFftPlan& plan = cached->plan;
 
     auto processChannel = [&](const float* signal, size_t chRe, size_t chIm) {
         std::vector<std::complex<double>> fftBuf(nFft);
@@ -250,8 +274,9 @@ inline bool mdxIstftStereo(
     const size_t maxBins = std::min(dimF, nFft / 2 + 1);
     const size_t pad = nFft / 2;
     const size_t paddedLen = outSamples + 2 * pad;
-    const std::vector<double> win = buildPeriodicHannWindow(nFft);
-    const MdxFftPlan plan(nFft);
+    const auto cached = getCachedMdxPlan(nFft);
+    const std::vector<double>& win = cached->window;
+    const MdxFftPlan& plan = cached->plan;
 
     auto reconstructChannel = [&](size_t chRe, size_t chIm, float* dst) {
         std::vector<std::complex<double>> fftBuf(nFft);

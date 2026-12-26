@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
@@ -52,6 +53,7 @@ class MainActivity : ComponentActivity() {
             }
             selectedAudioUri = uri
             selectedAudioName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "audio"
+            ServiceStatusBus.resetIdle()
         }
 
     private val folderPickerLauncher =
@@ -88,7 +90,7 @@ class MainActivity : ComponentActivity() {
 
         val topo = CpuTopologyProfiler.detect(minThreads = 2, maxThreads = 6)
         val thermal = ThermalMonitor.snapshot(this)
-        val saved = AppPrefs.load(this, topo.recommendedIntraThreads, 8)
+        val saved = AppPrefs.load(this, topo.recommendedIntraThreads, fallbackOverlap = 1)
         selectedModelPath = saved.modelPath?.takeIf { File(it).exists() }
         selectedModelName = if (selectedModelPath != null) saved.modelDisplayName else null
         selectedOutputTreeUri = saved.outputTreeUri
@@ -107,14 +109,15 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val overlapLabel = overlapModeLabel(saved.overlapMode)
         uiState = AcapellaUiState(
             prismMode = saved.prismMode,
             hp80Hz = saved.hp80Hz,
             intraThreads = saved.intraThreads,
-            chunkSec = saved.chunkSec,
+            overlapMode = saved.overlapMode,
             cpuSummary = "${topo.fastCores}/${topo.totalCores}C",
             thermalLabel = thermal.label,
-            statusText = "PRET (${saved.intraThreads}T / ${saved.chunkSec}S / XNNPACK)"
+            statusText = "PRET (${saved.intraThreads}T / $overlapLabel / XNNPACK)"
         )
 
         setContent {
@@ -143,9 +146,12 @@ class MainActivity : ComponentActivity() {
                 statusText = if (showServiceStatus) {
                     runState.statusText
                 } else {
-                    "PRET (${uiState.intraThreads}T / ${uiState.chunkSec}S / XNNPACK)"
+                    "PRET (${uiState.intraThreads}T / ${overlapModeLabel(uiState.overlapMode)} / XNNPACK)"
                 }
             )
+            BackHandler(enabled = showAbout) {
+                showAbout = false
+            }
             if (showAbout) {
                 AboutScreen(
                     prismMode = uiState.prismMode,
@@ -164,8 +170,8 @@ class MainActivity : ComponentActivity() {
                     onSelectThreads = { threads ->
                         persistState(uiState.copy(intraThreads = threads.coerceIn(2, 6)))
                     },
-                    onSelectChunkSec = { sec ->
-                        persistState(uiState.copy(chunkSec = sec.coerceIn(6, 10)))
+                    onSelectOverlap = { mode ->
+                        persistState(uiState.copy(overlapMode = mode.coerceIn(0, 2)))
                     },
                     onToggleHp80Hz = {
                         persistState(uiState.copy(hp80Hz = !uiState.hp80Hz))
@@ -187,7 +193,12 @@ class MainActivity : ComponentActivity() {
                             ServiceStatusBus.setError("CHOISIR UN FICHIER AUDIO D'ABORD")
                             return@AcapellaScreen
                         }
-                        if (selectedOutputTreeUri.isNullOrBlank()) {
+                        val treeStr = selectedOutputTreeUri
+                        val hasWritePerm = !treeStr.isNullOrBlank() &&
+                            hasPersistedWritePermission(Uri.parse(treeStr))
+                        if (!hasWritePerm) {
+                            selectedOutputTreeUri = null
+                            selectedOutputLabel = null
                             pendingStartAfterFolderPick = true
                             folderPickerLauncher.launch(null)
                             return@AcapellaScreen
@@ -199,11 +210,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun overlapModeLabel(mode: Int): String = when (mode) {
+        0 -> "FAST"
+        2 -> "HIGH"
+        else -> "BAL"
+    }
+
+    private fun hasPersistedWritePermission(treeUri: Uri): Boolean = runCatching {
+        contentResolver.persistedUriPermissions.any { it.uri == treeUri && it.isWritePermission }
+    }.getOrDefault(false)
+
     private fun launchExtractionService() {
         stopPreview()
         val intent = Intent(this, AcapellaForegroundService::class.java).apply {
             putExtra(AcapellaForegroundService.EXTRA_INTRA_THREADS, uiState.intraThreads)
-            putExtra(AcapellaForegroundService.EXTRA_CHUNK_SEC, uiState.chunkSec)
+            putExtra(AcapellaForegroundService.EXTRA_OVERLAP_MODE, uiState.overlapMode)
             putExtra(AcapellaForegroundService.EXTRA_HP_80HZ, uiState.hp80Hz)
             selectedModelPath?.let { putExtra(AcapellaForegroundService.EXTRA_MODEL_PATH, it) }
             selectedAudioUri?.let { putExtra(AcapellaForegroundService.EXTRA_INPUT_URI, it.toString()) }
@@ -226,7 +247,7 @@ class MainActivity : ComponentActivity() {
             prismMode = next.prismMode,
             hp80Hz = next.hp80Hz,
             intraThreads = next.intraThreads,
-            chunkSec = next.chunkSec,
+            overlapMode = next.overlapMode,
             modelPath = selectedModelPath,
             modelDisplayName = selectedModelName,
             outputTreeUri = selectedOutputTreeUri,

@@ -1,9 +1,5 @@
 package com.dedanche.acapella
 
-interface ProgressListener {
-    fun onProgress(pct: Int, status: String)
-}
-
 object NativeEngine {
     val isLibraryLoaded: Boolean = runCatching {
         System.loadLibrary("vocal_engine")
@@ -44,16 +40,4 @@ object NativeEngine {
         outPathPrimary: String,
         outPathSecondary24: String?
     ): Boolean
-
-    external fun extractVocalsPlanar(
-        modelPath: String,
-        outputPath16: String,
-        outputPath24: String?,
-        chunkSec: Int,
-        intraThreads: Int,
-        hp80Hz: Boolean,
-        moderatePauseMs: Int,
-        severePauseMs: Int,
-        listener: ProgressListener
-    ): Int
 }
