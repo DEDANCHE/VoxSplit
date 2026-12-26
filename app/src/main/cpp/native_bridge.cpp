@@ -38,6 +38,11 @@ Java_com_dedanche_acapella_NativeEngine_cancel(JNIEnv*, jobject) {
     gCancelled.store(true);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_dedanche_acapella_NativeEngine_resetCancel(JNIEnv*, jobject) {
+    gCancelled.store(false);
+}
+
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_dedanche_acapella_NativeEngine_analyzeBpm(
     JNIEnv* env,
@@ -76,7 +81,7 @@ Java_com_dedanche_acapella_NativeEngine_mdxStftChunk(
     jint dimF,
     jint dimT
 ) {
-    if (nFft <= 0 || hopLength <= 0 || dimF <= 0 || dimT <= 0) return nullptr;
+    if (gCancelled.load() || nFft <= 0 || hopLength <= 0 || dimF <= 0 || dimT <= 0) return nullptr;
     const std::vector<float> left = jfloatArrayToVector(env, jLeft);
     const std::vector<float> right = jfloatArrayToVector(env, jRight);
     const size_t n = std::min(left.size(), right.size());
@@ -109,7 +114,8 @@ Java_com_dedanche_acapella_NativeEngine_mdxIstftChunk(
     jfloatArray jOutLeft,
     jfloatArray jOutRight
 ) {
-    if (!jSpec || !jOutLeft || !jOutRight || nFft <= 0 || hopLength <= 0 || dimF <= 0 || dimT <= 0) {
+    if (gCancelled.load() || !jSpec || !jOutLeft || !jOutRight ||
+        nFft <= 0 || hopLength <= 0 || dimF <= 0 || dimT <= 0) {
         return JNI_FALSE;
     }
     const std::vector<float> spec = jfloatArrayToVector(env, jSpec);
@@ -189,7 +195,7 @@ Java_com_dedanche_acapella_NativeEngine_postProcessAndExportWav(
     jstring jOutPathPrimary,
     jstring jOutPathSecondary24
 ) {
-    if (inputSampleRate <= 0 || targetSampleRate <= 0 || !jOutPathPrimary) return JNI_FALSE;
+    if (gCancelled.load() || inputSampleRate <= 0 || targetSampleRate <= 0 || !jOutPathPrimary) return JNI_FALSE;
     std::vector<float> left = jfloatArrayToVector(env, jLeft);
     std::vector<float> right = jfloatArrayToVector(env, jRight);
     const size_t rawFrames = std::min(left.size(), right.size());

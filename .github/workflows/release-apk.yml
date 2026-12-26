@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Tag de release GitHub (ex: v1.0.8)'
+        description: 'Tag de release GitHub (ex: v1.0.9)'
         required: true
         type: string
-        default: v1.0.8
+        default: v1.0.9
       model_preset:
         description: 'Modèle vocal à intégrer dans l APK'
         required: true
@@ -58,10 +58,6 @@ jobs:
           echo "model_url=$MODEL_URL" >> "$GITHUB_OUTPUT"
           echo "Building release $TAG with bundled model $PRESET"
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
       - name: Download & bundle AI model into assets/models
         shell: bash
         run: |
@@ -71,23 +67,8 @@ jobs:
           ASSETS_DIR="app/src/main/assets/models"
           mkdir -p "$ASSETS_DIR" work
 
-          curl -fL --retry 3 --retry-delay 5 -o "work/${MODEL_NAME}.onnx" "$MODEL_URL"
-          ls -lh "work/${MODEL_NAME}.onnx"
-
-          # Try converting to .ort (arm64); fall back cleanly to .onnx if ORT Python version differs
-          if pip install --quiet onnxruntime onnx && \
-             python -m onnxruntime.tools.convert_onnx_models_to_ort \
-               "work/${MODEL_NAME}.onnx" \
-               --optimization_style Fixed \
-               --target_platform arm64 && \
-             [[ -f "work/${MODEL_NAME}.ort" ]]; then
-            cp "work/${MODEL_NAME}.ort" "${ASSETS_DIR}/${MODEL_NAME}.ort"
-            echo "Bundled optimized ORT model: ${ASSETS_DIR}/${MODEL_NAME}.ort"
-          else
-            cp "work/${MODEL_NAME}.onnx" "${ASSETS_DIR}/${MODEL_NAME}.onnx"
-            echo "Bundled ONNX model (fallback): ${ASSETS_DIR}/${MODEL_NAME}.onnx"
-          fi
-          ls -lh "$ASSETS_DIR"
+          curl -fL --retry 3 --retry-delay 5 -o "${ASSETS_DIR}/${MODEL_NAME}.onnx" "$MODEL_URL"
+          ls -lh "${ASSETS_DIR}/${MODEL_NAME}.onnx"
 
       - uses: actions/setup-java@v4
         with:

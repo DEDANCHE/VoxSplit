@@ -59,6 +59,9 @@ class AcapellaForegroundService : Service() {
         }
 
         cancelRequested.set(false)
+        if (NativeEngine.isLibraryLoaded) {
+            runCatching { NativeEngine.resetCancel() }
+        }
         val topo = CpuTopologyProfiler.detect(minThreads = 2, maxThreads = 6)
         val thermal = ThermalMonitor.snapshot(this)
         val intraThreads = intent?.getIntExtra(EXTRA_INTRA_THREADS, topo.recommendedIntraThreads)

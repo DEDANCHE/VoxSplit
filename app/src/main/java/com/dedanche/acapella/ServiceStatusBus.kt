@@ -132,7 +132,13 @@ object ServiceStatusBus {
             progressPct = 0,
             statusText = "ERREUR : $reason",
             activeAudioName = cur.activeAudioName,
-            liveThermalLabel = cur.liveThermalLabel
+            liveThermalLabel = cur.liveThermalLabel,
+            lastOutputName = cur.lastOutputName,
+            lastOutputUri = cur.lastOutputUri,
+            savedLocationLabel = cur.savedLocationLabel,
+            detectedBpm = cur.detectedBpm,
+            detectedKey = cur.detectedKey,
+            sourceFormatLabel = cur.sourceFormatLabel
         )
     }
 }

@@ -7,6 +7,8 @@ object NativeEngine {
 
     external fun cancel()
 
+    external fun resetCancel()
+
     external fun analyzeBpm(mono: FloatArray, sampleRate: Int): Float
 
     external fun analyzeKey(mono: FloatArray, sampleRate: Int): String

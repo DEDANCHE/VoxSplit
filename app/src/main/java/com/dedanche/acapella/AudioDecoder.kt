@@ -33,7 +33,7 @@ object AudioDecoder {
     private const val TIMEOUT_US = 10_000L
 
     private fun probeHeaderBitDepth(context: Context, uri: Uri): Int? = runCatching {
-        val header = ByteArray(256)
+        val header = ByteArray(8192)
         val read = context.contentResolver.openInputStream(uri)?.use { it.read(header) } ?: return null
         if (read < 12) return null
 
