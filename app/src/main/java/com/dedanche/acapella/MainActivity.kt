@@ -25,7 +25,7 @@ import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val previewPlayer = AudioPreviewPlayer()
-    private var isPreviewPlaying by mutableStateOf(false)
+    private var activePreview by mutableStateOf(ActivePreview.NONE)
     private var isPreviewPreparing by mutableStateOf(false)
 
     private var selectedAudioUri by mutableStateOf<Uri?>(null)
@@ -87,7 +87,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
 
-        val topo = CpuTopologyProfiler.detect(minThreads = 2, maxThreads = 6)
+        val topo = CpuTopologyProfiler.detect(minThreads = 4, maxThreads = 8)
         val thermal = ThermalMonitor.snapshot(this)
         val saved = AppPrefs.load(this, topo.recommendedIntraThreads, fallbackOverlap = 1)
         selectedModelPath = saved.modelPath?.takeIf { File(it).exists() }
@@ -110,7 +110,6 @@ class MainActivity : ComponentActivity() {
 
         val overlapLabel = overlapModeLabel(saved.overlapMode)
         uiState = AcapellaUiState(
-            prismMode = saved.prismMode,
             hp80Hz = saved.hp80Hz,
             intraThreads = saved.intraThreads,
             overlapMode = saved.overlapMode,
@@ -133,14 +132,20 @@ class MainActivity : ComponentActivity() {
                 isError = runState.isError,
                 progressPct = runState.progressPct,
                 thermalLabel = runState.liveThermalLabel ?: uiState.thermalLabel,
+                jobStartElapsedMs = runState.jobStartElapsedMs,
+                remainingUpdatedAtMs = runState.remainingUpdatedAtMs,
+                elapsedSec = runState.elapsedSec,
+                remainingSec = runState.remainingSec,
                 selectedAudioName = selectedAudioName ?: runState.activeAudioName,
                 selectedOutputLabel = selectedOutputLabel,
+                hasOutputFolder = !selectedOutputTreeUri.isNullOrBlank(),
                 selectedModelName = selectedModelName,
                 detectedBpm = runState.detectedBpm,
                 detectedKey = runState.detectedKey,
                 sourceFormatLabel = runState.sourceFormatLabel,
                 lastOutputName = runState.lastOutputName,
-                isPreviewPlaying = isPreviewPlaying,
+                lastInstName = runState.lastInstName,
+                activePreview = activePreview,
                 isPreviewPreparing = isPreviewPreparing,
                 statusText = if (showServiceStatus) {
                     runState.statusText
@@ -152,10 +157,7 @@ class MainActivity : ComponentActivity() {
                 showAbout = false
             }
             if (showAbout) {
-                AboutScreen(
-                    prismMode = uiState.prismMode,
-                    onBack = { showAbout = false }
-                )
+                AboutScreen(onBack = { showAbout = false })
             } else {
                 AcapellaScreen(
                     state = merged,
@@ -165,9 +167,10 @@ class MainActivity : ComponentActivity() {
                         pendingStartAfterFolderPick = false
                         folderPickerLauncher.launch(null)
                     },
+                    onOpenOutputFolder = { openOutputFolder(selectedOutputTreeUri) },
                     onPickModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
                     onSelectThreads = { threads ->
-                        persistState(uiState.copy(intraThreads = threads.coerceIn(2, 6)))
+                        persistState(uiState.copy(intraThreads = AppPrefs.normalizeThreads(threads)))
                     },
                     onSelectOverlap = { mode ->
                         persistState(uiState.copy(overlapMode = mode.coerceIn(0, 2)))
@@ -175,11 +178,10 @@ class MainActivity : ComponentActivity() {
                     onToggleHp80Hz = {
                         persistState(uiState.copy(hp80Hz = !uiState.hp80Hz))
                     },
-                    onTogglePrismMode = {
-                        persistState(uiState.copy(prismMode = !uiState.prismMode))
-                    },
-                    onTogglePreview = { togglePreview(runState.lastOutputUri) },
-                    onShare = { shareWav(runState.lastOutputUri) },
+                    onTogglePreviewVox = { togglePreview(ActivePreview.VOCALS, runState.lastOutputUri) },
+                    onTogglePreviewInst = { togglePreview(ActivePreview.INSTRUMENTAL, runState.lastInstUri) },
+                    onShareVox = { shareWav(runState.lastOutputUri, "Partager les voix") },
+                    onShareInst = { shareWav(runState.lastInstUri, "Partager l'instrumental") },
                     onStopSplit = {
                         val stopIntent = Intent(this, AcapellaForegroundService::class.java).apply {
                             action = AcapellaForegroundService.ACTION_STOP
@@ -219,6 +221,36 @@ class MainActivity : ComponentActivity() {
         contentResolver.persistedUriPermissions.any { it.uri == treeUri && it.isWritePermission }
     }.getOrDefault(false)
 
+    private fun openOutputFolder(treeUriStr: String?) {
+        if (treeUriStr.isNullOrBlank()) return
+        val treeUri = Uri.parse(treeUriStr)
+        val docUri = runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        }.getOrDefault(treeUri)
+
+        val dirIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = runCatching { startActivity(dirIntent) }.isSuccess
+        if (!opened) {
+            val treeDirIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(treeUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val openedTreeDir = runCatching { startActivity(treeDirIntent) }.isSuccess
+            if (!openedTreeDir) {
+                val fallback = Intent(Intent.ACTION_VIEW, treeUri).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { startActivity(fallback) }.onFailure {
+                    ServiceStatusBus.setError("AUCUN GESTIONNAIRE DE FICHIERS DISPONIBLE")
+                }
+            }
+        }
+    }
+
     private fun launchExtractionService() {
         stopPreview()
         val intent = Intent(this, AcapellaForegroundService::class.java).apply {
@@ -243,7 +275,6 @@ class MainActivity : ComponentActivity() {
         uiState = next
         AppPrefs.save(
             context = this,
-            prismMode = next.prismMode,
             hp80Hz = next.hp80Hz,
             intraThreads = next.intraThreads,
             overlapMode = next.overlapMode,
@@ -318,14 +349,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun togglePreview(uri: Uri?) {
+    private fun togglePreview(slot: ActivePreview, uri: Uri?) {
         val targetUri = uri ?: return
         if (isPreviewPreparing) return
-        if (isPreviewPlaying && previewPlayer.isPlaying()) {
+        if (activePreview == slot && previewPlayer.isPlaying()) {
             stopPreview()
             return
         }
         stopPreview()
+        activePreview = slot
         isPreviewPreparing = true
         val ok = previewPlayer.playUriAsync(
             context = this,
@@ -333,26 +365,25 @@ class MainActivity : ComponentActivity() {
             onPrepared = {
                 runOnUiThread {
                     isPreviewPreparing = false
-                    isPreviewPlaying = true
                 }
             },
             onStopped = {
                 runOnUiThread {
                     isPreviewPreparing = false
-                    isPreviewPlaying = false
+                    activePreview = ActivePreview.NONE
                 }
             }
         )
         if (!ok) {
             isPreviewPreparing = false
-            isPreviewPlaying = false
+            activePreview = ActivePreview.NONE
         }
     }
 
     private fun stopPreview() {
         previewPlayer.stop()
         isPreviewPreparing = false
-        isPreviewPlaying = false
+        activePreview = ActivePreview.NONE
     }
 
     override fun onPause() {
@@ -365,7 +396,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun shareWav(uri: Uri?) {
+    private fun shareWav(uri: Uri?, title: String) {
         val targetUri = uri ?: return
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "audio/wav"
@@ -373,7 +404,7 @@ class MainActivity : ComponentActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         runCatching {
-            startActivity(Intent.createChooser(shareIntent, "Partager l'acapella"))
+            startActivity(Intent.createChooser(shareIntent, title))
         }.onFailure {
             ServiceStatusBus.setError("PARTAGE INDISPONIBLE")
         }

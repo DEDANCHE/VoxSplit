@@ -26,13 +26,10 @@ import androidx.compose.ui.unit.sp
 
 @Composable
 fun AboutScreen(
-    prismMode: Boolean,
     onBack: () -> Unit
 ) {
     val bg = Color.Black
     val fg = Color.White
-    val borderColor = if (prismMode) Color(0xFF00E5FF) else Color.White
-    val accent = if (prismMode) Color(0xFFFF00E5) else Color.White
 
     Column(
         modifier = Modifier
@@ -50,7 +47,7 @@ fun AboutScreen(
         ) {
             Box(
                 modifier = Modifier
-                    .border(1.dp, borderColor, RoundedCornerShape(2.dp))
+                    .border(1.dp, fg, RoundedCornerShape(2.dp))
                     .clickable(onClick = onBack)
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
@@ -64,7 +61,7 @@ fun AboutScreen(
             }
             Text(
                 text = "ABOUT // CREDITS",
-                color = accent,
+                color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp
@@ -73,21 +70,19 @@ fun AboutScreen(
 
         CreditCard(
             title = "APPLICATION",
-            borderColor = borderColor,
             fg = fg,
             lines = listOf(
-                "VoxSplitP8P v1.0.9",
+                "VoxSplitP8P v1.0.10",
                 "Auteur : André (DEDANCHE)",
                 "Licence : GNU GPL-3.0",
                 "VIBECODED WITH GEMINI",
                 "Repo : github.com/DEDANCHE/VoxSplit",
-                "Séparation vocale hors ligne arm64-v8a"
+                "Séparation voix & instrumental hors ligne arm64-v8a"
             )
         )
 
         CreditCard(
             title = "MODÈLES IA & SÉPARATION VOCALE",
-            borderColor = borderColor,
             fg = fg,
             lines = listOf(
                 "• Kim_Vocal_2 (MDX-Net) — Kimberley Jensen",
@@ -100,7 +95,6 @@ fun AboutScreen(
 
         CreditCard(
             title = "RUNTIMES & FRAMEWORKS OPEN SOURCE",
-            borderColor = borderColor,
             fg = fg,
             lines = listOf(
                 "• Microsoft ONNX Runtime Mobile (v1.32.0) — Licence MIT",
@@ -112,12 +106,11 @@ fun AboutScreen(
 
         CreditCard(
             title = "DSP C++20 & ANALYSE AUDIO",
-            borderColor = borderColor,
             fg = fg,
             lines = listOf(
                 "• STFT / iSTFT Stockham mixte-radix cachée (n_fft=6144/7680)",
-                "• Goertzel fenêtré Hann C2–B5 + Krumhansl-Schmuckler (Key)",
-                "• Détecteur BPM 2 bandes percussives + peigne & prior Ellis",
+                "• Goertzel A2–B5 décimé 4x, accordage adaptatif & profils Sha'ath (Key)",
+                "• Détecteur BPM 3 bandes percussives + peigne 4/4 & grille rythmique",
                 "• Rééchantillonnage cubique Hermite & export WAV 16/24-bit"
             )
         )
@@ -135,14 +128,13 @@ fun AboutScreen(
 @Composable
 private fun CreditCard(
     title: String,
-    borderColor: Color,
     fg: Color,
     lines: List<String>
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, borderColor, RoundedCornerShape(2.dp))
+            .border(1.dp, fg, RoundedCornerShape(2.dp))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {

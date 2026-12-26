@@ -15,6 +15,8 @@ import kotlin.math.min
 data class SeparationResult(
     val left: FloatArray,
     val right: FloatArray,
+    val instLeft: FloatArray,
+    val instRight: FloatArray,
     val sampleRate: Int
 )
 
@@ -53,14 +55,23 @@ object MdxVocalSeparator {
         overlapMargin: Int = 8192,
         params: MdxParams = MdxParams.forModelPath(modelPath),
         isCancelled: () -> Boolean,
-        onProgress: (pct: Int, status: String, thermalLabel: String) -> Unit
+        onProgress: (
+            pct: Int,
+            status: String,
+            thermalLabel: String,
+            elapsedSec: Int,
+            remainingSec: Int
+        ) -> Unit
     ): SeparationResult? {
-        val threads = intraThreads.coerceIn(1, 6)
+        val threads = intraThreads.coerceIn(1, 8)
         val env = OrtEnvironment.getEnvironment()
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
             setInterOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            runCatching {
+                addConfigEntry("session.intra_op.allow_spinning", "1")
+            }
             // Enable ARM64 NEON XNNPACK EP when available; safely falls back to default CPU EP
             runCatching {
                 addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
@@ -173,45 +184,46 @@ object MdxVocalSeparator {
 
                     val done = c + 1
                     val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    val elapsedSec = (elapsedMs / 1000L).toInt().coerceAtLeast(0)
                     val avgPerChunkMs = elapsedMs.toDouble() / done.toDouble()
                     val remainingSec = ((numChunks - done) * avgPerChunkMs / 1000.0).toInt().coerceAtLeast(0)
-                    val etaText = if (done < numChunks) " · ETA ${formatEta(remainingSec)}" else ""
 
                     val pct = 10 + ((done * 80) / numChunks)
                     val thermal = ThermalMonitor.snapshot(context)
                     onProgress(
                         pct.coerceIn(10, 90),
-                        "IA $done/$numChunks (${thermal.label})$etaText",
-                        thermal.label
+                        "IA $done/$numChunks (${thermal.label})",
+                        thermal.label,
+                        elapsedSec,
+                        remainingSec
                     )
 
+                    // Generous thermal headroom: only pause on SEVERE or CRITICAL
                     if (thermal.label == "SEVERE" || thermal.label == "CRITICAL") {
                         runCatching { Thread.sleep(thermal.severePauseMs.toLong()) }
-                    } else if (thermal.label == "MODERATE") {
-                        runCatching { Thread.sleep(thermal.moderatePauseMs.toLong()) }
                     }
                 }
 
+                // Normalize vocals and mutate audio.left/audio.right in-place as the instrumental stem
+                // (avoids allocating two extra full-track FloatArrays, saving ~100 MB peak RAM on long tracks)
                 for (i in 0 until totalSamples) {
                     val w = weightSum[i]
                     if (w > 1e-6f) {
                         outLeft[i] /= w
                         outRight[i] /= w
                     }
+                    audio.left[i] -= outLeft[i]
+                    audio.right[i] -= outRight[i]
                 }
 
                 SeparationResult(
                     left = outLeft,
                     right = outRight,
+                    instLeft = audio.left,
+                    instRight = audio.right,
                     sampleRate = audio.sampleRate
                 )
             }
         }
-    }
-
-    private fun formatEta(seconds: Int): String {
-        val m = seconds / 60
-        val s = seconds % 60
-        return if (m > 0) "${m}m${s.toString().padStart(2, '0')}s" else "${s}s"
     }
 }

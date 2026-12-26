@@ -3,7 +3,6 @@ package com.dedanche.acapella
 import android.content.Context
 
 data class SavedPrefs(
-    val prismMode: Boolean,
     val hp80Hz: Boolean,
     val intraThreads: Int,
     val overlapMode: Int,
@@ -15,7 +14,6 @@ data class SavedPrefs(
 
 object AppPrefs {
     private const val PREFS_NAME = "voxsplit_prefs"
-    private const val KEY_PRISM = "prism_mode"
     private const val KEY_HP80 = "hp_80hz"
     private const val KEY_THREADS = "intra_threads"
     private const val KEY_OVERLAP = "overlap_mode"
@@ -24,12 +22,18 @@ object AppPrefs {
     private const val KEY_OUTPUT_TREE_URI = "output_tree_uri"
     private const val KEY_OUTPUT_TREE_LABEL = "output_tree_label"
 
+    fun normalizeThreads(raw: Int): Int = when {
+        raw <= 4 -> 4
+        raw == 5 -> 5
+        raw <= 7 -> 6
+        else -> 8
+    }
+
     fun load(context: Context, fallbackThreads: Int, fallbackOverlap: Int = 1): SavedPrefs {
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return SavedPrefs(
-            prismMode = sp.getBoolean(KEY_PRISM, false),
             hp80Hz = sp.getBoolean(KEY_HP80, true),
-            intraThreads = sp.getInt(KEY_THREADS, fallbackThreads).coerceIn(2, 6),
+            intraThreads = normalizeThreads(sp.getInt(KEY_THREADS, fallbackThreads)),
             overlapMode = sp.getInt(KEY_OVERLAP, fallbackOverlap).coerceIn(0, 2),
             modelPath = sp.getString(KEY_MODEL_PATH, null),
             modelDisplayName = sp.getString(KEY_MODEL_NAME, null),
@@ -40,7 +44,6 @@ object AppPrefs {
 
     fun save(
         context: Context,
-        prismMode: Boolean,
         hp80Hz: Boolean,
         intraThreads: Int,
         overlapMode: Int,
@@ -51,9 +54,8 @@ object AppPrefs {
     ) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_PRISM, prismMode)
             .putBoolean(KEY_HP80, hp80Hz)
-            .putInt(KEY_THREADS, intraThreads.coerceIn(2, 6))
+            .putInt(KEY_THREADS, normalizeThreads(intraThreads))
             .putInt(KEY_OVERLAP, overlapMode.coerceIn(0, 2))
             .putString(KEY_MODEL_PATH, modelPath)
             .putString(KEY_MODEL_NAME, modelDisplayName)

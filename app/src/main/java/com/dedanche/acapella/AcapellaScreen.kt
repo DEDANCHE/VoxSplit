@@ -1,5 +1,6 @@
 package com.dedanche.acapella
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -18,6 +20,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -26,28 +33,36 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
+enum class ActivePreview { NONE, VOCALS, INSTRUMENTAL }
+
 data class AcapellaUiState(
-    val prismMode: Boolean = false,
     val hp80Hz: Boolean = true,
-    val intraThreads: Int = 5,
+    val intraThreads: Int = 6,
     val overlapMode: Int = 1,
     val isRunning: Boolean = false,
     val isCancelling: Boolean = false,
     val isError: Boolean = false,
     val progressPct: Int = 0,
-    val statusText: String = "PRET (5 THREADS / XNNPACK)",
+    val statusText: String = "PRET (6T / BAL / XNNPACK)",
     val cpuSummary: String = "",
     val thermalLabel: String = "NOMINAL",
+    val jobStartElapsedMs: Long? = null,
+    val remainingUpdatedAtMs: Long? = null,
+    val elapsedSec: Int? = null,
+    val remainingSec: Int? = null,
     val selectedAudioName: String? = null,
     val selectedOutputLabel: String? = null,
+    val hasOutputFolder: Boolean = false,
     val selectedModelName: String? = null,
     val detectedBpm: Float? = null,
     val detectedKey: String? = null,
     val sourceFormatLabel: String? = null,
     val lastOutputName: String? = null,
-    val isPreviewPlaying: Boolean = false,
+    val lastInstName: String? = null,
+    val activePreview: ActivePreview = ActivePreview.NONE,
     val isPreviewPreparing: Boolean = false
 )
 
@@ -57,25 +72,35 @@ fun AcapellaScreen(
     onOpenAbout: () -> Unit = {},
     onPickAudio: () -> Unit = {},
     onPickOutputFolder: () -> Unit = {},
+    onOpenOutputFolder: () -> Unit = {},
     onPickModel: () -> Unit = {},
     onSelectThreads: (Int) -> Unit = {},
     onSelectOverlap: (Int) -> Unit = {},
     onToggleHp80Hz: () -> Unit = {},
-    onTogglePrismMode: () -> Unit = {},
-    onTogglePreview: () -> Unit = {},
-    onShare: () -> Unit = {},
+    onTogglePreviewVox: () -> Unit = {},
+    onTogglePreviewInst: () -> Unit = {},
+    onShareVox: () -> Unit = {},
+    onShareInst: () -> Unit = {},
     onStopSplit: () -> Unit = {},
     onStartSplit: () -> Unit = {}
 ) {
     val bg = Color.Black
     val fg = Color.White
-    val borderColor = if (state.prismMode) Color(0xFF00E5FF) else Color.White
-    val accent = if (state.prismMode) Color(0xFFFF00E5) else Color.White
     val errorColor = Color(0xFFFF5252)
     val thermalColor = when (state.thermalLabel) {
         "SEVERE", "CRITICAL" -> errorColor
         "MODERATE" -> Color(0xFFFFB74D)
         else -> fg.copy(alpha = 0.75f)
+    }
+
+    var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(state.isRunning, state.jobStartElapsedMs) {
+        if (state.isRunning) {
+            while (true) {
+                nowElapsedMs = SystemClock.elapsedRealtime()
+                delay(1000L)
+            }
+        }
     }
 
     Column(
@@ -93,7 +118,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.9",
+                text = "VOXSPLIT P8P // v1.0.10",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -101,7 +126,7 @@ fun AcapellaScreen(
             )
             Box(
                 modifier = Modifier
-                    .border(1.dp, borderColor, RoundedCornerShape(2.dp))
+                    .border(1.dp, fg, RoundedCornerShape(2.dp))
                     .clickable(onClick = onOpenAbout)
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
@@ -128,7 +153,7 @@ fun AcapellaScreen(
             fontSize = 10.sp
         )
 
-        val statusBorder = if (state.isError) errorColor else borderColor
+        val statusBorder = if (state.isError) errorColor else fg
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -147,9 +172,46 @@ fun AcapellaScreen(
                     progress = { (state.progressPct.coerceIn(0, 100)) / 100f },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(4.dp),
-                    color = accent,
+                        .height(5.dp),
+                    color = fg,
                     trackColor = Color.DarkGray
+                )
+                val liveElapsedSec = state.jobStartElapsedMs?.let { startMs ->
+                    ((nowElapsedMs - startMs) / 1000L).toInt().coerceAtLeast(state.elapsedSec ?: 0)
+                } ?: state.elapsedSec ?: 0
+                val liveRemainingSec = state.remainingSec?.let { baseRem ->
+                    val sinceUpdate = state.remainingUpdatedAtMs?.let { updMs ->
+                        ((nowElapsedMs - updMs) / 1000L).toInt().coerceAtLeast(0)
+                    } ?: 0
+                    (baseRem - sinceUpdate).coerceAtLeast(0)
+                }
+                val elapsedText = formatDuration(liveElapsedSec)
+                val remText = liveRemainingSec?.let { formatDuration(it) } ?: "--:--"
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "ÉCOULÉ : $elapsedText",
+                        color = fg.copy(alpha = 0.85f),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "RESTANT : $remText",
+                        color = fg.copy(alpha = 0.85f),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    )
+                }
+            } else if (state.elapsedSec != null && state.lastOutputName != null) {
+                Text(
+                    text = "DURÉE TOTALE : ${formatDuration(state.elapsedSec)}",
+                    color = fg.copy(alpha = 0.8f),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
                 )
             }
             if ((state.detectedBpm != null && state.detectedBpm > 0f) ||
@@ -163,7 +225,7 @@ fun AcapellaScreen(
                 }.joinToString("  |  ")
                 Text(
                     text = badge,
-                    color = accent,
+                    color = fg,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     fontSize = 11.sp
@@ -171,13 +233,12 @@ fun AcapellaScreen(
             }
         }
 
-        SectionLabel("SOURCE & SORTIE (FORMAT ORIGINAL)", fg)
+        SectionLabel("SOURCE & SORTIE (VOIX + INST / FORMAT ORIGINAL)", fg)
         PickerRow(
             prefix = "AUDIO",
             value = state.selectedAudioName ?: "CHOISIR FICHIER AUDIO",
             selected = state.selectedAudioName != null,
             enabled = !state.isRunning,
-            border = borderColor,
             fg = fg,
             onClick = onPickAudio
         )
@@ -186,7 +247,6 @@ fun AcapellaScreen(
             value = state.selectedOutputLabel ?: "CHOISIR DOSSIER DE SORTIE",
             selected = state.selectedOutputLabel != null,
             enabled = !state.isRunning,
-            border = borderColor,
             fg = fg,
             onClick = onPickOutputFolder
         )
@@ -195,7 +255,6 @@ fun AcapellaScreen(
             value = state.selectedModelName ?: "CHOISIR MODÈLE .ORT/.ONNX",
             selected = state.selectedModelName != null,
             enabled = !state.isRunning,
-            border = borderColor,
             fg = fg,
             onClick = onPickModel
         )
@@ -205,13 +264,11 @@ fun AcapellaScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf(2, 4, 5, 6).forEach { threads ->
+            listOf(4, 5, 6, 8).forEach { threads ->
                 ChipButton(
                     label = "${threads}T",
                     selected = state.intraThreads == threads,
                     enabled = !state.isRunning,
-                    border = borderColor,
-                    accent = accent,
                     fg = fg,
                     onClick = { onSelectThreads(threads) },
                     modifier = Modifier.weight(1f)
@@ -229,8 +286,6 @@ fun AcapellaScreen(
                     label = label,
                     selected = state.overlapMode == mode,
                     enabled = !state.isRunning,
-                    border = borderColor,
-                    accent = accent,
                     fg = fg,
                     onClick = { onSelectOverlap(mode) },
                     modifier = Modifier.weight(1f)
@@ -238,114 +293,142 @@ fun AcapellaScreen(
             }
         }
 
-        SectionLabel("OPTIONS", fg)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ChipButton(
-                label = "HP 80HZ",
-                selected = state.hp80Hz,
-                enabled = !state.isRunning,
-                border = borderColor,
-                accent = accent,
-                fg = fg,
-                onClick = onToggleHp80Hz,
-                modifier = Modifier.weight(1f)
-            )
-            ChipButton(
-                label = "PRISM",
-                selected = state.prismMode,
-                enabled = true,
-                border = borderColor,
-                accent = accent,
-                fg = fg,
-                onClick = onTogglePrismMode,
-                modifier = Modifier.weight(1f)
-            )
-        }
+        SectionLabel("FILTRE VOIX", fg)
+        ChipButton(
+            label = if (state.hp80Hz) "HP 80HZ : ON (VOIX)" else "HP 80HZ : OFF",
+            selected = state.hp80Hz,
+            enabled = !state.isRunning,
+            fg = fg,
+            onClick = onToggleHp80Hz,
+            modifier = Modifier.fillMaxWidth()
+        )
 
+        // Primary large action button
         if (state.isRunning) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, if (state.isCancelling) Color.DarkGray else accent, RoundedCornerShape(2.dp))
+                    .heightIn(min = 64.dp)
+                    .border(2.dp, if (state.isCancelling) Color.DarkGray else fg, RoundedCornerShape(3.dp))
+                    .background(Color.Transparent)
                     .clickable(enabled = !state.isCancelling, onClick = onStopSplit)
-                    .padding(vertical = 12.dp),
+                    .padding(vertical = 20.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (state.isCancelling) "STOPPING…" else "STOP (${state.progressPct}%)",
+                    text = if (state.isCancelling) "STOPPING…" else "STOP  (${state.progressPct}%)",
                     color = if (state.isCancelling) Color.DarkGray else fg,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = 16.sp
                 )
             }
         } else {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, borderColor, RoundedCornerShape(2.dp))
+                    .heightIn(min = 64.dp)
+                    .border(2.dp, fg, RoundedCornerShape(3.dp))
+                    .background(fg)
                     .clickable(onClick = onStartSplit)
-                    .padding(vertical = 12.dp),
+                    .padding(vertical = 20.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "EXTRACT ACAPELLA",
+                    color = bg,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            }
+        }
+
+        if (state.hasOutputFolder) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, fg, RoundedCornerShape(2.dp))
+                    .clickable(onClick = onOpenOutputFolder)
+                    .padding(vertical = 11.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "OUVRIR DOSSIER DE DESTINATION",
                     color = fg,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = 11.sp
                 )
             }
         }
 
         if (state.lastOutputName != null && !state.isRunning) {
+            val voxPlaying = state.activePreview == ActivePreview.VOCALS
+            val instPlaying = state.activePreview == ActivePreview.INSTRUMENTAL
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val previewLabel = when {
-                    state.isPreviewPreparing -> "LOADING…"
-                    state.isPreviewPlaying -> "STOP PREVIEW"
-                    else -> "PREVIEW"
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .border(1.dp, if (state.isPreviewPlaying) accent else borderColor, RoundedCornerShape(2.dp))
-                        .background(if (state.isPreviewPlaying) accent else Color.Transparent)
-                        .clickable(enabled = !state.isPreviewPreparing, onClick = onTogglePreview)
-                        .padding(vertical = 10.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = previewLabel,
-                        color = if (state.isPreviewPlaying) Color.Black else fg,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .border(1.dp, borderColor, RoundedCornerShape(2.dp))
-                        .clickable(onClick = onShare)
-                        .padding(vertical = 10.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "SHARE WAV",
-                        color = fg,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp
-                    )
-                }
+                ChipButton(
+                    label = when {
+                        state.isPreviewPreparing && voxPlaying -> "LOADING…"
+                        voxPlaying -> "STOP VOX"
+                        else -> "PREVIEW VOX"
+                    },
+                    selected = voxPlaying && !state.isPreviewPreparing,
+                    enabled = !state.isPreviewPreparing,
+                    fg = fg,
+                    onClick = onTogglePreviewVox,
+                    modifier = Modifier.weight(1f)
+                )
+                ChipButton(
+                    label = when {
+                        state.isPreviewPreparing && instPlaying -> "LOADING…"
+                        instPlaying -> "STOP INST"
+                        else -> "PREVIEW INST"
+                    },
+                    selected = instPlaying && !state.isPreviewPreparing,
+                    enabled = !state.isPreviewPreparing && state.lastInstName != null,
+                    fg = fg,
+                    onClick = onTogglePreviewInst,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ChipButton(
+                    label = "SHARE VOX",
+                    selected = false,
+                    enabled = true,
+                    fg = fg,
+                    onClick = onShareVox,
+                    modifier = Modifier.weight(1f)
+                )
+                ChipButton(
+                    label = "SHARE INST",
+                    selected = false,
+                    enabled = state.lastInstName != null,
+                    fg = fg,
+                    onClick = onShareInst,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
+    }
+}
+
+private fun formatDuration(totalSeconds: Int): String {
+    val s = totalSeconds.coerceAtLeast(0)
+    val h = s / 3600
+    val m = (s % 3600) / 60
+    val sec = s % 60
+    return if (h > 0) {
+        "${h}:${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}"
+    } else {
+        "${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}"
     }
 }
 
@@ -365,14 +448,13 @@ private fun PickerRow(
     value: String,
     selected: Boolean,
     enabled: Boolean,
-    border: Color,
     fg: Color,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, if (enabled) border else Color.DarkGray, RoundedCornerShape(2.dp))
+            .border(1.dp, if (enabled) fg else Color.DarkGray, RoundedCornerShape(2.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -406,8 +488,6 @@ private fun ChipButton(
     label: String,
     selected: Boolean,
     enabled: Boolean,
-    border: Color,
-    accent: Color,
     fg: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -417,15 +497,15 @@ private fun ChipButton(
             .border(
                 1.dp,
                 when {
-                    selected -> accent
-                    enabled -> border
+                    selected -> fg
+                    enabled -> fg
                     else -> Color.DarkGray
                 },
                 RoundedCornerShape(2.dp)
             )
-            .background(if (selected) accent else Color.Transparent)
+            .background(if (selected) fg else Color.Transparent)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 8.dp),
+            .padding(vertical = 9.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(

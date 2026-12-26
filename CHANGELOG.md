@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.0.10] - 2026-12-26
+### Added
+- Export dual vocals + phase-coherent instrumental (`mix - vocals`, without `hp80Hz` on instrumental) in exact original input format.
+- Live 1-second ticking elapsed (`ÉCOULÉ`) and remaining (`RESTANT`) duration timers during processing.
+- Direct button to open the chosen SAF destination folder (`OUVRIR DOSSIER DE DESTINATION`) with multi-intent fallbacks.
+- Side-by-side `PREVIEW VOX` / `PREVIEW INST` and `SHARE VOX` / `SHARE INST` controls.
+- Removed `PRISM` theme (pure monochrome black/white UI) and enlarged primary `EXTRACT ACAPELLA` / `STOP` button (`64.dp`).
+- Exploited thermal headroom (`4T/5T/6T/8T`, `allow_spinning=1`, pauses only on `SEVERE`/`CRITICAL`).
+- 3-pass DSP refinement for `bpm_detector.hpp` (3-band percussive onset, silence trimming, crest-weighted Pearson ACF, 4/4 comb, Ellis prior, phase-locked beat-grid verification) and `key_detector.hpp` (4x anti-aliased decimation, adaptive tuning, sidelobe suppression, `clarity^2` weighting, bass tonic boost, Sha'ath/Temperley profiles).
+
+### Fixed
+- Reused `audio.left`/`audio.right` in-place for the instrumental stem in `MdxVocalSeparator.kt` (~100 MB peak RAM saved on long tracks).
+- Fixed missing `G#` bass pitch class in `key_detector.hpp` (`midi <= 56` for full `A2..G#3` octave).
+- Enforced concave-down guard (`denom < -1e-9f`) in parabolic BPM interpolation and local `combScores` peak snapping for harmonic ratios.
+- Normalized saved/detected thread counts to `4/5/6/8T` in `AppPrefs.kt`, `CpuTopologyProfiler.kt`, `MainActivity.kt`, and `AcapellaForegroundService.kt`.
+- Added `cancelRequested` guards right after vocals and instrumental WAV exports to prevent false error states on user stop.
+
 ## [1.0.9] - 2026-12-26
 ### Fixed & Hardened
 - Enforced 16 KB ELF page alignment (`-Wl,-z,max-page-size=16384`) on `libvocal_engine.so` and added automated `readelf` verification in CI.

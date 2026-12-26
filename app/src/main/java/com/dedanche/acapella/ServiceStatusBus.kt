@@ -1,6 +1,7 @@
 package com.dedanche.acapella
 
 import android.net.Uri
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,11 +12,17 @@ data class ServiceRunState(
     val isError: Boolean = false,
     val isCancelled: Boolean = false,
     val progressPct: Int = 0,
-    val statusText: String = "PRET (5 THREADS / XNNPACK)",
+    val statusText: String = "PRET (6T / BAL / XNNPACK)",
     val activeAudioName: String? = null,
     val liveThermalLabel: String? = null,
+    val jobStartElapsedMs: Long? = null,
+    val remainingUpdatedAtMs: Long? = null,
+    val elapsedSec: Int? = null,
+    val remainingSec: Int? = null,
     val lastOutputName: String? = null,
     val lastOutputUri: Uri? = null,
+    val lastInstName: String? = null,
+    val lastInstUri: Uri? = null,
     val savedLocationLabel: String? = null,
     val detectedBpm: Float? = null,
     val detectedKey: String? = null,
@@ -45,7 +52,11 @@ object ServiceStatusBus {
             progressPct = 0,
             statusText = status,
             activeAudioName = audioName,
-            liveThermalLabel = thermalLabel
+            liveThermalLabel = thermalLabel,
+            jobStartElapsedMs = SystemClock.elapsedRealtime(),
+            remainingUpdatedAtMs = null,
+            elapsedSec = 0,
+            remainingSec = null
         )
     }
 
@@ -64,7 +75,13 @@ object ServiceStatusBus {
         _state.value = cur.copy(isCancelling = true, statusText = "ANNULATION…")
     }
 
-    fun setProgress(pct: Int, status: String, thermalLabel: String? = null) {
+    fun setProgress(
+        pct: Int,
+        status: String,
+        thermalLabel: String? = null,
+        elapsedSec: Int? = null,
+        remainingSec: Int? = null
+    ) {
         val cur = _state.value
         _state.value = cur.copy(
             isRunning = true,
@@ -72,14 +89,21 @@ object ServiceStatusBus {
             isCancelled = false,
             progressPct = pct.coerceIn(0, 100),
             statusText = status,
-            liveThermalLabel = thermalLabel ?: cur.liveThermalLabel
+            liveThermalLabel = thermalLabel ?: cur.liveThermalLabel,
+            jobStartElapsedMs = cur.jobStartElapsedMs ?: SystemClock.elapsedRealtime(),
+            remainingUpdatedAtMs = if (remainingSec != null) SystemClock.elapsedRealtime() else cur.remainingUpdatedAtMs,
+            elapsedSec = elapsedSec ?: cur.elapsedSec,
+            remainingSec = remainingSec ?: cur.remainingSec
         )
     }
 
     fun setCompleted(
         outputName: String,
         outputUri: Uri?,
+        instName: String? = null,
+        instUri: Uri? = null,
         savedLocationLabel: String? = null,
+        elapsedSec: Int? = null,
         bpm: Float? = null,
         key: String? = null
     ) {
@@ -87,17 +111,22 @@ object ServiceStatusBus {
         val finalBpm = bpm?.takeIf { it > 0f } ?: cur.detectedBpm
         val finalKey = key?.takeIf { it.isNotBlank() && it != "N/A" } ?: cur.detectedKey
         val locSuffix = if (!savedLocationLabel.isNullOrBlank()) " → $savedLocationLabel" else ""
+        val instSuffix = if (!instName.isNullOrBlank()) " (+INST)" else ""
         _state.value = ServiceRunState(
             isRunning = false,
             isCancelling = false,
             isError = false,
             isCancelled = false,
             progressPct = 100,
-            statusText = "ENREGISTRÉ : $outputName$locSuffix",
+            statusText = "ENREGISTRÉ : $outputName$instSuffix$locSuffix",
             activeAudioName = cur.activeAudioName,
             liveThermalLabel = cur.liveThermalLabel,
+            elapsedSec = elapsedSec ?: cur.elapsedSec,
+            remainingSec = 0,
             lastOutputName = outputName,
             lastOutputUri = outputUri,
+            lastInstName = instName,
+            lastInstUri = instUri,
             savedLocationLabel = savedLocationLabel,
             detectedBpm = finalBpm,
             detectedKey = finalKey,
@@ -116,6 +145,8 @@ object ServiceStatusBus {
             statusText = "ANNULÉ",
             activeAudioName = cur.activeAudioName,
             liveThermalLabel = cur.liveThermalLabel,
+            elapsedSec = cur.elapsedSec,
+            remainingSec = null,
             detectedBpm = cur.detectedBpm,
             detectedKey = cur.detectedKey,
             sourceFormatLabel = cur.sourceFormatLabel
@@ -133,8 +164,12 @@ object ServiceStatusBus {
             statusText = "ERREUR : $reason",
             activeAudioName = cur.activeAudioName,
             liveThermalLabel = cur.liveThermalLabel,
+            elapsedSec = cur.elapsedSec,
+            remainingSec = null,
             lastOutputName = cur.lastOutputName,
             lastOutputUri = cur.lastOutputUri,
+            lastInstName = cur.lastInstName,
+            lastInstUri = cur.lastInstUri,
             savedLocationLabel = cur.savedLocationLabel,
             detectedBpm = cur.detectedBpm,
             detectedKey = cur.detectedKey,
