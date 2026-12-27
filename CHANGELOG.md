@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.13] - 2026-12-27
+### Fixed
+- Restored pristine **FP32 `Kim_Vocal_2.onnx` (64 MB)** in `release-apk.yml` (removed FP16 conversion that overflowed unnormalized MDX-Net STFT magnitudes and caused severe audio distortion).
+- Enforced bit-exact **`batch_size = 1` inference** in `MdxVocalSeparator.kt` while keeping the `TURBO 2×` dual-worker pipeline, FP32 4-thread STFT, `NNAPI`, live °C temperature, and `× RT` speed.
+- Auto-refreshed cached bundled `(INTÉGRÉ)` models on startup in `MainActivity.kt` so upgrading from `v1.0.12` immediately replaces the 32 MB FP16 file with the clean 64 MB FP32 model.
+
 ## [1.0.12] - 2026-12-27
 ### Added
 - **FP32 4-thread STFT/iSTFT** (`mdx_stft.hpp`) & NEON-friendly compiler flags (`CMakeLists.txt`).

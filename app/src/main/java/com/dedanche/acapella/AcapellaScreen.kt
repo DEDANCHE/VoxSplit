@@ -144,7 +144,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.12",
+                text = "VOXSPLIT P8P // v1.0.13",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,

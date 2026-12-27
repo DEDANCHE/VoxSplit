@@ -111,12 +111,14 @@ class MainActivity : ComponentActivity() {
         selectedOutputTreeUri = saved.outputTreeUri
         selectedOutputLabel = saved.outputTreeLabel
 
-        if (selectedModelPath == null) {
+        val needsBundledRefresh = selectedModelPath == null ||
+            selectedModelName?.contains("(INTÉGRÉ)") == true
+        if (needsBundledRefresh) {
             lifecycleScope.launch {
                 val bundled = withContext(Dispatchers.IO) {
                     ModelAssetManager.ensureBundledModel(this@MainActivity)
                 }
-                if (bundled != null && selectedModelPath == null) {
+                if (bundled != null && needsBundledRefresh) {
                     selectedModelPath = bundled.path
                     selectedModelName = bundled.displayName
                     persistState(uiState)

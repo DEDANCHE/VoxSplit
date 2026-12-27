@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Tag de release GitHub (ex: v1.0.12)'
+        description: 'Tag de release GitHub (ex: v1.0.13)'
         required: true
         type: string
-        default: v1.0.12
+        default: v1.0.13
       model_preset:
         description: 'Modèle vocal à intégrer dans l APK'
         required: true
@@ -20,11 +20,6 @@ on:
           - Kim_Vocal_2
           - UVR-MDX-NET-Voc_FT
           - UVR_MDXNET_Main
-      quantize_fp16:
-        description: 'Convertir le modèle ONNX en FP16 (~2x plus léger/rapide)'
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -74,38 +69,6 @@ jobs:
 
           curl -fL --retry 3 --retry-delay 5 -o "${ASSETS_DIR}/${MODEL_NAME}.onnx" "$MODEL_URL"
           ls -lh "${ASSETS_DIR}/${MODEL_NAME}.onnx"
-
-          DO_FP16="${{ inputs.quantize_fp16 }}"
-          if [[ "${{ github.event_name }}" != "workflow_dispatch" ]]; then
-            DO_FP16="true"
-          fi
-          if [[ "$DO_FP16" == "true" ]]; then
-            echo "Attempting FP16 conversion (keep_io_types=True)..."
-            pip install --quiet onnx onnxconverter-common || true
-            MODEL_FILE="${ASSETS_DIR}/${MODEL_NAME}.onnx" FP16_FILE="${ASSETS_DIR}/${MODEL_NAME}_fp16.onnx" python3 - <<'PY' || true
-          import os, shutil
-          src = os.environ["MODEL_FILE"]
-          dst = os.environ["FP16_FILE"]
-          try:
-              import onnx
-              from onnxconverter_common import float16
-              model = onnx.load(src)
-              model_fp16 = float16.convert_float_to_float16(model, keep_io_types=True)
-              onnx.save(model_fp16, dst)
-              if os.path.exists(dst) and os.path.getsize(dst) > 5 * 1024 * 1024:
-                  shutil.move(dst, src)
-                  print(f"FP16 conversion succeeded: {os.path.getsize(src) / (1024*1024):.1f} MB")
-              else:
-                  print("FP16 output invalid, keeping original FP32 model")
-                  if os.path.exists(dst):
-                      os.remove(dst)
-          except Exception as e:
-              print(f"FP16 conversion skipped (keeping FP32): {e}")
-              if os.path.exists(dst):
-                  os.remove(dst)
-          PY
-            ls -lh "${ASSETS_DIR}/${MODEL_NAME}.onnx"
-          fi
 
       - uses: actions/setup-java@v4
         with:
