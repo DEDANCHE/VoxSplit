@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.12] - 2026-12-27
+### Added
+- **FP32 4-thread STFT/iSTFT** (`mdx_stft.hpp`) & NEON-friendly compiler flags (`CMakeLists.txt`).
+- **`TURBO 2×` dual-worker ORT pipeline** + dynamic **`batch_size = 2` (`[B2]`)** inference, `ExecutionMode.PARALLEL`, `set_denormal_as_zero=1`, and performance-core priority.
+- **Optional `NNAPI` acceleration toggle** (with automatic fallback to XNNPACK NEON) and thread chips expanded to **`4T / 6T / 8T / 9T`** (`8T` default on Tensor G3).
+- **Automatic FP16 ONNX model conversion** (`keep_io_types=True`) in `release-apk.yml` with safe fallback to FP32.
+- **Live °C battery temperature** and real-time **`× RT` separation speed** indicators.
+- **Multi-file batch queue** (`OpenMultipleDocuments`) with `[1/N]` progress & immediate temp cleanup.
+- **Instant `ANALYSER BPM / KEY`** button (fast 60 s mono decode without running AI separation).
+- **Camelot Wheel notation** (`Am / 8A`) in badge and optional filename tags (`TAGS NOM`).
+- **Studio DSP post-processing**: smooth **`-0.3 dBFS` soft-limiter**, **`-45 dBFS` vocal noise gate** (vocals only), and **`-1 dBFS` peak normalization**.
+- **A/B synced preview** with seek bar (`Slider` + `mm:ss / mm:ss`).
+- **Android incoming share** (`ACTION_SEND` / `ACTION_SEND_MULTIPLE` for `audio/*`).
+
 ## [1.0.11] - 2026-12-26
 ### Added
 - Display input audio track duration immediately upon selection (`MediaMetadataRetriever` with `MediaExtractor` fallback) and refine with exact decoded duration.

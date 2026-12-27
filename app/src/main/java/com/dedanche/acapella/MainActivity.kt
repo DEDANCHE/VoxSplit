@@ -28,9 +28,10 @@ class MainActivity : ComponentActivity() {
     private var activePreview by mutableStateOf(ActivePreview.NONE)
     private var isPreviewPreparing by mutableStateOf(false)
 
-    private var selectedAudioUri by mutableStateOf<Uri?>(null)
-    private var selectedAudioName by mutableStateOf<String?>(null)
+    private var selectedAudioUris by mutableStateOf<List<Uri>>(emptyList())
+    private var selectedAudioNames by mutableStateOf<List<String>>(emptyList())
     private var selectedAudioDurationSec by mutableStateOf<Int?>(null)
+    private var isQuickAnalyzing by mutableStateOf(false)
     private var selectedOutputTreeUri by mutableStateOf<String?>(null)
     private var selectedOutputLabel by mutableStateOf<String?>(null)
     private var selectedModelPath by mutableStateOf<String?>(null)
@@ -43,24 +44,29 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* no-op */ }
 
     private val audioPickerLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri == null) return@registerForActivityResult
-            runCatching {
-                contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isEmpty()) return@registerForActivityResult
+            uris.forEach { uri ->
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
             }
-            selectedAudioUri = uri
-            selectedAudioName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "audio"
+            selectedAudioUris = uris
+            selectedAudioNames = uris.map { queryDisplayName(it) ?: it.lastPathSegment ?: "audio" }
             selectedAudioDurationSec = null
             ServiceStatusBus.resetIdle()
-            lifecycleScope.launch {
-                val durationSec = withContext(Dispatchers.IO) {
-                    AudioDecoder.probeDurationSec(this@MainActivity, uri)
-                }
-                if (selectedAudioUri == uri) {
-                    selectedAudioDurationSec = durationSec
+            if (uris.size == 1) {
+                val firstUri = uris.first()
+                lifecycleScope.launch {
+                    val durationSec = withContext(Dispatchers.IO) {
+                        AudioDecoder.probeDurationSec(this@MainActivity, firstUri)
+                    }
+                    if (selectedAudioUris.firstOrNull() == firstUri && selectedAudioUris.size == 1) {
+                        selectedAudioDurationSec = durationSec
+                    }
                 }
             }
         }
@@ -97,7 +103,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
 
-        val topo = CpuTopologyProfiler.detect(minThreads = 4, maxThreads = 8)
+        val topo = CpuTopologyProfiler.detect(minThreads = 4, maxThreads = 9)
         val thermal = ThermalMonitor.snapshot(this)
         val saved = AppPrefs.load(this, topo.recommendedIntraThreads, fallbackOverlap = 1)
         selectedModelPath = saved.modelPath?.takeIf { File(it).exists() }
@@ -123,10 +129,18 @@ class MainActivity : ComponentActivity() {
             hp80Hz = saved.hp80Hz,
             intraThreads = saved.intraThreads,
             overlapMode = saved.overlapMode,
+            turbo2x = saved.turbo2x,
+            useNnapi = saved.useNnapi,
+            softLimit = saved.softLimit,
+            vocalGate = saved.vocalGate,
+            normalizePeak = saved.normalizePeak,
+            includeTagsInName = saved.includeTagsInName,
             cpuSummary = "${topo.fastCores}/${topo.totalCores}C",
             thermalLabel = thermal.label,
-            statusText = "PRET (${saved.intraThreads}T / $overlapLabel / XNNPACK)"
+            tempC = thermal.tempC,
+            statusText = "PRET (${formatAccelLabel(saved.intraThreads, saved.turbo2x, saved.useNnapi)} / $overlapLabel / XNNPACK)"
         )
+        handleIncomingShareIntent(intent)
 
         setContent {
             val runState by ServiceStatusBus.state.collectAsState()
@@ -134,7 +148,14 @@ class MainActivity : ComponentActivity() {
                 runState.isCancelling ||
                 runState.isError ||
                 runState.isCancelled ||
-                runState.lastOutputName != null
+                runState.lastOutputName != null ||
+                runState.statusText == "ANALYSE TERMINÉE"
+
+            val displayAudioName = when {
+                selectedAudioNames.size > 1 -> "${selectedAudioNames.first()} (+${selectedAudioNames.size - 1})"
+                selectedAudioNames.size == 1 -> selectedAudioNames.first()
+                else -> runState.activeAudioName
+            }
 
             val merged = uiState.copy(
                 isRunning = runState.isRunning,
@@ -142,11 +163,17 @@ class MainActivity : ComponentActivity() {
                 isError = runState.isError,
                 progressPct = runState.progressPct,
                 thermalLabel = runState.liveThermalLabel ?: uiState.thermalLabel,
+                tempC = runState.liveTempC ?: uiState.tempC,
+                speedRt = runState.speedRt,
+                batchIndex = runState.batchIndex,
+                batchTotal = runState.batchTotal,
                 jobStartElapsedMs = runState.jobStartElapsedMs,
                 remainingUpdatedAtMs = runState.remainingUpdatedAtMs,
                 elapsedSec = runState.elapsedSec,
                 remainingSec = runState.remainingSec,
-                selectedAudioName = selectedAudioName ?: runState.activeAudioName,
+                selectedAudioName = displayAudioName,
+                selectedAudioCount = selectedAudioUris.size,
+                isQuickAnalyzing = isQuickAnalyzing,
                 selectedOutputLabel = selectedOutputLabel,
                 hasOutputFolder = !selectedOutputTreeUri.isNullOrBlank(),
                 selectedModelName = selectedModelName,
@@ -161,7 +188,7 @@ class MainActivity : ComponentActivity() {
                 statusText = if (showServiceStatus) {
                     runState.statusText
                 } else {
-                    "PRET (${uiState.intraThreads}T / ${overlapModeLabel(uiState.overlapMode)} / XNNPACK)"
+                    "PRET (${formatAccelLabel(uiState.intraThreads, uiState.turbo2x, uiState.useNnapi)} / ${overlapModeLabel(uiState.overlapMode)} / XNNPACK)"
                 }
             )
             BackHandler(enabled = showAbout) {
@@ -174,6 +201,7 @@ class MainActivity : ComponentActivity() {
                     state = merged,
                     onOpenAbout = { showAbout = true },
                     onPickAudio = { audioPickerLauncher.launch(arrayOf("audio/*")) },
+                    onQuickAnalyze = { runQuickAnalysis() },
                     onPickOutputFolder = {
                         pendingStartAfterFolderPick = false
                         folderPickerLauncher.launch(null)
@@ -189,8 +217,28 @@ class MainActivity : ComponentActivity() {
                     onToggleHp80Hz = {
                         persistState(uiState.copy(hp80Hz = !uiState.hp80Hz))
                     },
+                    onToggleTurbo2x = {
+                        persistState(uiState.copy(turbo2x = !uiState.turbo2x))
+                    },
+                    onToggleNnapi = {
+                        persistState(uiState.copy(useNnapi = !uiState.useNnapi))
+                    },
+                    onToggleSoftLimit = {
+                        persistState(uiState.copy(softLimit = !uiState.softLimit))
+                    },
+                    onToggleVocalGate = {
+                        persistState(uiState.copy(vocalGate = !uiState.vocalGate))
+                    },
+                    onToggleNormalizePeak = {
+                        persistState(uiState.copy(normalizePeak = !uiState.normalizePeak))
+                    },
+                    onToggleIncludeTags = {
+                        persistState(uiState.copy(includeTagsInName = !uiState.includeTagsInName))
+                    },
                     onTogglePreviewVox = { togglePreview(ActivePreview.VOCALS, runState.lastOutputUri) },
                     onTogglePreviewInst = { togglePreview(ActivePreview.INSTRUMENTAL, runState.lastInstUri) },
+                    onSeekPreview = { posMs -> previewPlayer.seekTo(posMs) },
+                    getPreviewProgress = { previewPlayer.currentPositionMs() to previewPlayer.durationMs() },
                     onShareVox = { shareWav(runState.lastOutputUri, "Partager les voix") },
                     onShareInst = { shareWav(runState.lastInstUri, "Partager l'instrumental") },
                     onStopSplit = {
@@ -201,7 +249,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onStartSplit = {
                         if (runState.isRunning || runState.isCancelling) return@AcapellaScreen
-                        if (selectedAudioUri == null) {
+                        if (selectedAudioUris.isEmpty()) {
                             ServiceStatusBus.setError("CHOISIR UN FICHIER AUDIO D'ABORD")
                             return@AcapellaScreen
                         }
@@ -218,6 +266,101 @@ class MainActivity : ComponentActivity() {
                         launchExtractionService()
                     }
                 )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        val uris: List<Uri> = when (action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) listOf(uri) else emptyList()
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list.orEmpty().filterNotNull()
+            }
+            else -> emptyList()
+        }
+        if (uris.isEmpty()) return
+        selectedAudioUris = uris
+        selectedAudioNames = uris.map { queryDisplayName(it) ?: it.lastPathSegment ?: "audio" }
+        selectedAudioDurationSec = null
+        ServiceStatusBus.resetIdle()
+        if (uris.size == 1) {
+            val firstUri = uris.first()
+            lifecycleScope.launch {
+                val durationSec = withContext(Dispatchers.IO) {
+                    AudioDecoder.probeDurationSec(this@MainActivity, firstUri)
+                }
+                if (selectedAudioUris.firstOrNull() == firstUri && selectedAudioUris.size == 1) {
+                    selectedAudioDurationSec = durationSec
+                }
+            }
+        }
+    }
+
+    private fun formatAccelLabel(threads: Int, turbo2x: Boolean, useNnapi: Boolean): String =
+        buildString {
+            append("${threads}T")
+            if (useNnapi) append(" NNAPI")
+            else if (turbo2x) append(" 2×")
+        }
+
+    private fun runQuickAnalysis() {
+        val targetUri = selectedAudioUris.firstOrNull() ?: return
+        val targetName = selectedAudioNames.firstOrNull()
+        if (isQuickAnalyzing || ServiceStatusBus.state.value.isRunning) return
+        if (!NativeEngine.isLibraryLoaded) {
+            ServiceStatusBus.setError("LIBRAIRIE NATIVE ABSENTE")
+            return
+        }
+        isQuickAnalyzing = true
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    val decoded = AudioDecoder.decodeMonoForAnalysis(this@MainActivity, targetUri, maxSeconds = 60)
+                        ?: return@withContext null
+                    val bpm = runCatching {
+                        NativeEngine.analyzeBpm(decoded.mono, decoded.sampleRate)
+                    }.getOrDefault(0f)
+                    val key = runCatching {
+                        NativeEngine.analyzeKey(decoded.mono, decoded.sampleRate)
+                    }.getOrDefault("N/A")
+                    Triple(bpm, key, decoded)
+                }
+                if (result == null) {
+                    ServiceStatusBus.setError("ANALYSE BPM/KEY ÉCHOUÉE")
+                } else {
+                    val (bpm, key, decoded) = result
+                    ServiceStatusBus.setQuickAnalysis(
+                        audioName = targetName,
+                        bpm = bpm,
+                        key = key,
+                        sourceFormatLabel = decoded.sourceFormatLabel,
+                        sourceDurationSec = decoded.durationSec ?: selectedAudioDurationSec
+                    )
+                }
+            } finally {
+                isQuickAnalyzing = false
             }
         }
     }
@@ -267,10 +410,28 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(this, AcapellaForegroundService::class.java).apply {
             putExtra(AcapellaForegroundService.EXTRA_INTRA_THREADS, uiState.intraThreads)
             putExtra(AcapellaForegroundService.EXTRA_OVERLAP_MODE, uiState.overlapMode)
+            putExtra(AcapellaForegroundService.EXTRA_TURBO_2X, uiState.turbo2x)
+            putExtra(AcapellaForegroundService.EXTRA_USE_NNAPI, uiState.useNnapi)
+            putExtra(AcapellaForegroundService.EXTRA_SOFT_LIMIT, uiState.softLimit)
+            putExtra(AcapellaForegroundService.EXTRA_VOCAL_GATE, uiState.vocalGate)
+            putExtra(AcapellaForegroundService.EXTRA_NORMALIZE_PEAK, uiState.normalizePeak)
+            putExtra(AcapellaForegroundService.EXTRA_INCLUDE_TAGS, uiState.includeTagsInName)
             putExtra(AcapellaForegroundService.EXTRA_HP_80HZ, uiState.hp80Hz)
             selectedModelPath?.let { putExtra(AcapellaForegroundService.EXTRA_MODEL_PATH, it) }
-            selectedAudioUri?.let { putExtra(AcapellaForegroundService.EXTRA_INPUT_URI, it.toString()) }
-            selectedAudioName?.let { putExtra(AcapellaForegroundService.EXTRA_AUDIO_NAME, it) }
+            selectedAudioUris.firstOrNull()?.let {
+                putExtra(AcapellaForegroundService.EXTRA_INPUT_URI, it.toString())
+            }
+            selectedAudioNames.firstOrNull()?.let {
+                putExtra(AcapellaForegroundService.EXTRA_AUDIO_NAME, it)
+            }
+            putStringArrayListExtra(
+                AcapellaForegroundService.EXTRA_INPUT_URIS,
+                ArrayList(selectedAudioUris.map { it.toString() })
+            )
+            putStringArrayListExtra(
+                AcapellaForegroundService.EXTRA_AUDIO_NAMES,
+                ArrayList(selectedAudioNames)
+            )
             selectedAudioDurationSec?.let {
                 putExtra(AcapellaForegroundService.EXTRA_AUDIO_DURATION_SEC, it)
             }
@@ -292,6 +453,12 @@ class MainActivity : ComponentActivity() {
             hp80Hz = next.hp80Hz,
             intraThreads = next.intraThreads,
             overlapMode = next.overlapMode,
+            turbo2x = next.turbo2x,
+            useNnapi = next.useNnapi,
+            softLimit = next.softLimit,
+            vocalGate = next.vocalGate,
+            normalizePeak = next.normalizePeak,
+            includeTagsInName = next.includeTagsInName,
             modelPath = selectedModelPath,
             modelDisplayName = selectedModelName,
             outputTreeUri = selectedOutputTreeUri,
@@ -370,12 +537,19 @@ class MainActivity : ComponentActivity() {
             stopPreview()
             return
         }
+        // Preserve timestamp when A/B switching between Vocals and Instrumental
+        val syncPosMs = if (activePreview != ActivePreview.NONE && activePreview != slot) {
+            previewPlayer.currentPositionMs()
+        } else {
+            0
+        }
         stopPreview()
         activePreview = slot
         isPreviewPreparing = true
         val ok = previewPlayer.playUriAsync(
             context = this,
             uri = targetUri,
+            seekToMs = syncPosMs,
             onPrepared = {
                 runOnUiThread {
                     isPreviewPreparing = false

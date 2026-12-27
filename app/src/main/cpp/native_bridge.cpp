@@ -192,6 +192,9 @@ Java_com_dedanche_acapella_NativeEngine_postProcessAndExportWav(
     jint targetSampleRate,
     jint primaryBits,
     jboolean hp80Hz,
+    jboolean softLimit,
+    jboolean vocalGate,
+    jboolean normalizePeak,
     jstring jOutPathPrimary,
     jstring jOutPathSecondary24
 ) {
@@ -218,6 +221,63 @@ Java_com_dedanche_acapella_NativeEngine_postProcessAndExportWav(
         for (size_t i = 0; i < frames; ++i) {
             left[i] = hpL.process(left[i]);
             right[i] = hpR.process(right[i]);
+        }
+    }
+
+    // Smooth stereo vocal noise gate (-45 dBFS) to clean silence gaps between verses
+    if (vocalGate == JNI_TRUE) {
+        const float sr = static_cast<float>(targetSampleRate);
+        const float envRelease = std::exp(-1.0f / (sr * 0.12f));
+        const float gainAttack = std::exp(-1.0f / (sr * 0.008f));
+        const float gainRelease = std::exp(-1.0f / (sr * 0.080f));
+        constexpr float kGateThresh = 0.0056f; // ~ -45 dBFS
+        float env = 0.0f;
+        float gain = 1.0f;
+        for (size_t i = 0; i < frames; ++i) {
+            const float l = std::isfinite(left[i]) ? left[i] : 0.0f;
+            const float r = std::isfinite(right[i]) ? right[i] : 0.0f;
+            const float peak = std::max(std::fabs(l), std::fabs(r));
+            env = (peak > env) ? peak : (envRelease * env + (1.0f - envRelease) * peak);
+            const float targetGain = (env >= kGateThresh)
+                ? 1.0f
+                : (env / kGateThresh) * (env / kGateThresh);
+            const float coeff = (targetGain > gain) ? gainAttack : gainRelease;
+            gain = coeff * gain + (1.0f - coeff) * targetGain;
+            left[i] = l * gain;
+            right[i] = r * gain;
+        }
+    }
+
+    // Peak normalization to -1.0 dBFS (0.89125) for DAW-ready stems
+    if (normalizePeak == JNI_TRUE) {
+        float maxPeak = 0.0f;
+        for (size_t i = 0; i < frames; ++i) {
+            const float l = std::isfinite(left[i]) ? std::fabs(left[i]) : 0.0f;
+            const float r = std::isfinite(right[i]) ? std::fabs(right[i]) : 0.0f;
+            maxPeak = std::max(maxPeak, std::max(l, r));
+        }
+        if (maxPeak > 1e-4f) {
+            const float scale = 0.89125f / maxPeak;
+            for (size_t i = 0; i < frames; ++i) {
+                left[i] *= scale;
+                right[i] *= scale;
+            }
+        }
+    }
+
+    if (softLimit == JNI_TRUE) {
+        constexpr float kThresh = 0.90f;
+        constexpr float kHeadroom = 0.066f; // ceiling ~0.966 (-0.3 dBFS)
+        auto softClip = [](float x) -> float {
+            if (!std::isfinite(x)) return 0.0f;
+            const float ax = std::fabs(x);
+            if (ax <= kThresh) return x;
+            const float limited = kThresh + kHeadroom * std::tanh((ax - kThresh) / kHeadroom);
+            return (x >= 0.0f) ? limited : -limited;
+        };
+        for (size_t i = 0; i < frames; ++i) {
+            left[i] = softClip(left[i]);
+            right[i] = softClip(right[i]);
         }
     }
 

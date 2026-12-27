@@ -10,7 +10,7 @@ data class CpuTopologyInfo(
 )
 
 object CpuTopologyProfiler {
-    fun detect(minThreads: Int = 4, maxThreads: Int = 8): CpuTopologyInfo {
+    fun detect(minThreads: Int = 4, maxThreads: Int = 9): CpuTopologyInfo {
         val cpuRoot = File("/sys/devices/system/cpu")
         val coreFreqs = mutableListOf<Long>()
 
@@ -41,8 +41,8 @@ object CpuTopologyProfiler {
         val fastCores = coreFreqs.count { it >= threshold }.coerceAtLeast(1)
 
         val recommended = when {
+            totalCores >= 8 && fastCores >= 5 -> 8.coerceIn(minThreads, maxThreads)
             fastCores >= 6 -> maxThreads.coerceAtMost(6)
-            fastCores >= 5 -> 6.coerceIn(minThreads, maxThreads)
             fastCores >= 4 -> fastCores.coerceIn(minThreads, maxThreads)
             fastCores == 3 -> 4.coerceIn(minThreads, maxThreads)
             else -> fastCores.coerceIn(minThreads, maxThreads)

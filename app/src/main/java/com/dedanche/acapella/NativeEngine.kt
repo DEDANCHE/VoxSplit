@@ -39,6 +39,9 @@ object NativeEngine {
         targetSampleRate: Int,
         primaryBits: Int,
         hp80Hz: Boolean,
+        softLimit: Boolean = true,
+        vocalGate: Boolean = false,
+        normalizePeak: Boolean = false,
         outPathPrimary: String,
         outPathSecondary24: String?
     ): Boolean

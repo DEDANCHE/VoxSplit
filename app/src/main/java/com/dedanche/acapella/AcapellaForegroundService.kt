@@ -63,12 +63,13 @@ class AcapellaForegroundService : Service() {
         if (NativeEngine.isLibraryLoaded) {
             runCatching { NativeEngine.resetCancel() }
         }
-        val topo = CpuTopologyProfiler.detect(minThreads = 4, maxThreads = 8)
+        val topo = CpuTopologyProfiler.detect(minThreads = 4, maxThreads = 9)
         val thermal = ThermalMonitor.snapshot(this)
         val intraThreads = AppPrefs.normalizeThreads(
             intent?.getIntExtra(EXTRA_INTRA_THREADS, topo.recommendedIntraThreads)
                 ?: topo.recommendedIntraThreads
         )
+        val turbo2x = intent?.getBooleanExtra(EXTRA_TURBO_2X, true) ?: true
         val overlapMode = intent?.getIntExtra(EXTRA_OVERLAP_MODE, 1)?.coerceIn(0, 2) ?: 1
         val overlapMargin = when (overlapMode) {
             0 -> 4096
@@ -81,19 +82,42 @@ class AcapellaForegroundService : Service() {
             else -> "BAL"
         }
         val hp80Hz = intent?.getBooleanExtra(EXTRA_HP_80HZ, true) ?: true
+        val useNnapi = intent?.getBooleanExtra(EXTRA_USE_NNAPI, false) ?: false
+        val softLimit = intent?.getBooleanExtra(EXTRA_SOFT_LIMIT, true) ?: true
+        val vocalGate = intent?.getBooleanExtra(EXTRA_VOCAL_GATE, false) ?: false
+        val normalizePeak = intent?.getBooleanExtra(EXTRA_NORMALIZE_PEAK, false) ?: false
+        val includeTagsInName = intent?.getBooleanExtra(EXTRA_INCLUDE_TAGS, true) ?: true
         val modelPathExtra = intent?.getStringExtra(EXTRA_MODEL_PATH).orEmpty()
         val inputUriStr = intent?.getStringExtra(EXTRA_INPUT_URI).orEmpty()
         val audioName = intent?.getStringExtra(EXTRA_AUDIO_NAME)
+        val inputUrisExtra = intent?.getStringArrayListExtra(EXTRA_INPUT_URIS)
+        val audioNamesExtra = intent?.getStringArrayListExtra(EXTRA_AUDIO_NAMES)
+        val inputQueue: List<Pair<String, String?>> = when {
+            !inputUrisExtra.isNullOrEmpty() -> inputUrisExtra.mapIndexed { idx, u ->
+                u to audioNamesExtra?.getOrNull(idx)
+            }
+            inputUriStr.isNotBlank() -> listOf(inputUriStr to audioName)
+            else -> emptyList()
+        }
+        val batchTotal = inputQueue.size.coerceAtLeast(1)
         val initialDurationSec = intent?.getIntExtra(EXTRA_AUDIO_DURATION_SEC, -1)?.takeIf { it > 0 }
         val outputTreeUriStr = intent?.getStringExtra(EXTRA_OUTPUT_TREE_URI).orEmpty()
         val outputTreeLabel = intent?.getStringExtra(EXTRA_OUTPUT_TREE_LABEL).orEmpty()
 
-        val startMsg = "DÉMARRAGE (${intraThreads}T / $overlapLabel / ${thermal.label})…"
+        val accelLabel = buildString {
+            append("${intraThreads}T")
+            if (useNnapi) append(" NNAPI")
+            else if (turbo2x) append(" 2×")
+        }
+        val startMsg = "DÉMARRAGE ($accelLabel / $overlapLabel / ${thermal.label})…"
         startForegroundWithType(buildNotification(startMsg, 0, indeterminate = true))
         ServiceStatusBus.setStarting(
             startMsg,
-            audioName = audioName,
+            audioName = inputQueue.firstOrNull()?.second ?: audioName,
             thermalLabel = thermal.label,
+            tempC = thermal.tempC,
+            batchIndex = 0,
+            batchTotal = batchTotal,
             sourceDurationSec = initialDurationSec
         )
 
@@ -122,7 +146,7 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
-                if (inputUriStr.isBlank()) {
+                if (inputQueue.isEmpty()) {
                     ServiceStatusBus.setError("AUCUN FICHIER AUDIO SÉLECTIONNÉ")
                     return@launch
                 }
@@ -143,216 +167,289 @@ class AcapellaForegroundService : Service() {
                     return@launch
                 }
 
-                ServiceStatusBus.setProgress(2, "DÉCODAGE AUDIO…", elapsedSec = totalElapsedSec())
-                updateNotification("DÉCODAGE AUDIO…", 2, indeterminate = false)
+                var lastSavedVocalsUri: Uri? = null
+                var lastSavedInstUri: Uri? = null
+                var lastVocalsName = ""
+                var lastInstName: String? = null
+                var lastSavedLabel = outputTreeLabel.ifBlank { "Music/VoxSplit" }
+                var lastBpm = 0f
+                var lastKey = "N/A"
+                var completedCount = 0
 
-                val decoded = AudioDecoder.decodeToStereo44k(
-                    context = this@AcapellaForegroundService,
-                    uri = Uri.parse(inputUriStr),
-                    isCancelled = { cancelRequested.get() },
-                    onProgress = { decodePct ->
-                        val mapped = 2 + (decodePct * 8) / 100
-                        ServiceStatusBus.setProgress(
-                            mapped,
-                            "DÉCODAGE $decodePct%",
-                            elapsedSec = totalElapsedSec()
-                        )
+                for ((batchIdx, item) in inputQueue.withIndex()) {
+                    if (cancelRequested.get()) {
+                        ServiceStatusBus.setCancelled()
+                        return@launch
                     }
-                )
-                if (cancelRequested.get()) {
-                    ServiceStatusBus.setCancelled()
-                    return@launch
-                }
-                if (decoded == null) {
-                    ServiceStatusBus.setError("DÉCODAGE AUDIO ÉCHOUÉ")
-                    return@launch
-                }
+                    val itemUriStr = item.first
+                    val itemName = item.second
+                    val batchPrefix = if (batchTotal > 1) "[${batchIdx + 1}/$batchTotal] " else ""
+                    fun mapBatchPct(itemPct: Int): Int =
+                        (((batchIdx * 100) + itemPct.coerceIn(0, 100)) / batchTotal).coerceIn(0, 100)
 
-                // Analyze BPM & Key on central 60 s of the full decoded mix
-                val totalDecoded = min(decoded.left.size, decoded.right.size)
-                val windowLen = min(totalDecoded, decoded.sampleRate * 60)
-                val startOffset = ((totalDecoded - windowLen) / 2).coerceAtLeast(0)
-                val monoMix = FloatArray(windowLen) { i ->
-                    0.5f * (decoded.left[startOffset + i] + decoded.right[startOffset + i])
-                }
-                val detectedBpm = runCatching {
-                    NativeEngine.analyzeBpm(monoMix, decoded.sampleRate)
-                }.getOrDefault(0f)
-                val detectedKey = runCatching {
-                    NativeEngine.analyzeKey(monoMix, decoded.sampleRate)
-                }.getOrDefault("N/A")
-                val decodedDurationSec = decoded.durationSec.takeIf { it > 0 } ?: initialDurationSec
-                ServiceStatusBus.setAnalysis(
-                    detectedBpm,
-                    detectedKey,
-                    decoded.sourceFormatLabel,
-                    decodedDurationSec
-                )
-
-                val separated = MdxVocalSeparator.separate(
-                    context = this@AcapellaForegroundService,
-                    modelPath = resolvedModelPath,
-                    audio = decoded,
-                    intraThreads = intraThreads,
-                    overlapMargin = overlapMargin,
-                    params = MdxParams.forModelPath(resolvedModelPath),
-                    isCancelled = { cancelRequested.get() },
-                    onProgress = { pct, status, liveThermal, _, remSec ->
-                        ServiceStatusBus.setProgress(
-                            pct = pct,
-                            status = status,
-                            thermalLabel = liveThermal,
-                            elapsedSec = totalElapsedSec(),
-                            remainingSec = remSec
-                        )
-                        updateNotification(status, pct, indeterminate = false)
-                    }
-                )
-                if (cancelRequested.get()) {
-                    ServiceStatusBus.setCancelled()
-                    return@launch
-                }
-                if (separated == null) {
-                    ServiceStatusBus.setError("INFÉRENCE MDX-NET ÉCHOUÉE")
-                    return@launch
-                }
-
-                // Export both Vocals and Instrumental at the EXACT original format
-                val targetSampleRate = decoded.sourceSampleRate.coerceIn(8000, 192000)
-                val primaryBits = if (decoded.sourceBitDepth >= 24) 24 else 16
-                val khzTag = if (targetSampleRate % 1000 == 0) {
-                    "${targetSampleRate / 1000}k"
-                } else {
-                    String.format(Locale.US, "%.1fk", targetSampleRate / 1000.0)
-                }
-
-                val safeBase = sanitizeBaseName(audioName)
-                val bpmTag = if (detectedBpm > 0f) "_${detectedBpm.roundToInt()}bpm" else ""
-                val keyTag = if (detectedKey.isNotBlank() && detectedKey != "N/A") {
-                    "_" + detectedKey.replace("#", "s")
-                } else {
-                    ""
-                }
-
-                val vocalsName = "${safeBase}${bpmTag}${keyTag}_vocals_${primaryBits}b${khzTag}.wav"
-                val instName = "${safeBase}${bpmTag}${keyTag}_instrumental_${primaryBits}b${khzTag}.wav"
-
-                val tmpVocals = File(workDir, "$vocalsName.tmp")
-                val stagedVocals = File(workDir, vocalsName)
-                val tmpInst = File(workDir, "$instName.tmp")
-                val stagedInst = File(workDir, instName)
-                tempFiles += listOf(tmpVocals, stagedVocals, tmpInst, stagedInst)
-
-                ServiceStatusBus.setProgress(
-                    93,
-                    "EXPORT VOIX ${decoded.sourceFormatLabel}…",
-                    elapsedSec = totalElapsedSec(),
-                    remainingSec = 2
-                )
-                updateNotification("EXPORT VOIX ${decoded.sourceFormatLabel}…", 93, indeterminate = true)
-
-                val vocalsOk = NativeEngine.postProcessAndExportWav(
-                    left = separated.left,
-                    right = separated.right,
-                    inputSampleRate = separated.sampleRate,
-                    targetSampleRate = targetSampleRate,
-                    primaryBits = primaryBits,
-                    hp80Hz = hp80Hz,
-                    outPathPrimary = tmpVocals.absolutePath,
-                    outPathSecondary24 = null
-                )
-                if (cancelRequested.get()) {
-                    ServiceStatusBus.setCancelled()
-                    return@launch
-                }
-                if (!vocalsOk || tmpVocals.length() <= 44L) {
-                    ServiceStatusBus.setError("ÉCHEC EXPORT VOIX")
-                    return@launch
-                }
-                if (stagedVocals.exists()) stagedVocals.delete()
-                if (!tmpVocals.renameTo(stagedVocals)) {
-                    tmpVocals.copyTo(stagedVocals, overwrite = true)
-                    tmpVocals.delete()
-                }
-
-                ServiceStatusBus.setProgress(
-                    96,
-                    "EXPORT INSTRUMENTAL ${decoded.sourceFormatLabel}…",
-                    elapsedSec = totalElapsedSec(),
-                    remainingSec = 1
-                )
-                updateNotification("EXPORT INSTRUMENTAL…", 96, indeterminate = true)
-
-                // Preserve low-end/kick on the instrumental stem (hp80Hz = false)
-                val instOk = NativeEngine.postProcessAndExportWav(
-                    left = separated.instLeft,
-                    right = separated.instRight,
-                    inputSampleRate = separated.sampleRate,
-                    targetSampleRate = targetSampleRate,
-                    primaryBits = primaryBits,
-                    hp80Hz = false,
-                    outPathPrimary = tmpInst.absolutePath,
-                    outPathSecondary24 = null
-                )
-                if (cancelRequested.get()) {
-                    ServiceStatusBus.setCancelled()
-                    return@launch
-                }
-                val hasInst = instOk && tmpInst.length() > 44L
-                if (hasInst) {
-                    if (stagedInst.exists()) stagedInst.delete()
-                    if (!tmpInst.renameTo(stagedInst)) {
-                        tmpInst.copyTo(stagedInst, overwrite = true)
-                        tmpInst.delete()
-                    }
-                }
-
-                val savedVocalsUri: Uri?
-                val savedInstUri: Uri?
-                val savedLabel: String
-                if (outputTreeUriStr.isNotBlank()) {
-                    val treeUri = Uri.parse(outputTreeUriStr)
-                    savedVocalsUri = MediaStoreExporter.publishWavToTree(
-                        context = this@AcapellaForegroundService,
-                        treeUri = treeUri,
-                        sourceWav = stagedVocals
+                    ServiceStatusBus.setProgress(
+                        pct = mapBatchPct(2),
+                        status = "${batchPrefix}DÉCODAGE AUDIO…",
+                        batchIndex = batchIdx,
+                        batchTotal = batchTotal,
+                        elapsedSec = totalElapsedSec()
                     )
-                    savedInstUri = if (hasInst) {
-                        MediaStoreExporter.publishWavToTree(
+                    updateNotification("${batchPrefix}DÉCODAGE AUDIO…", mapBatchPct(2), indeterminate = false)
+
+                    val decoded = AudioDecoder.decodeToStereo44k(
+                        context = this@AcapellaForegroundService,
+                        uri = Uri.parse(itemUriStr),
+                        isCancelled = { cancelRequested.get() },
+                        onProgress = { decodePct ->
+                            val mapped = mapBatchPct(2 + (decodePct * 8) / 100)
+                            ServiceStatusBus.setProgress(
+                                pct = mapped,
+                                status = "${batchPrefix}DÉCODAGE $decodePct%",
+                                batchIndex = batchIdx,
+                                batchTotal = batchTotal,
+                                elapsedSec = totalElapsedSec()
+                            )
+                        }
+                    )
+                    if (cancelRequested.get()) {
+                        ServiceStatusBus.setCancelled()
+                        return@launch
+                    }
+                    if (decoded == null) {
+                        ServiceStatusBus.setError("${batchPrefix}DÉCODAGE AUDIO ÉCHOUÉ")
+                        return@launch
+                    }
+
+                    // Analyze BPM & Key on central 60 s of the full decoded mix
+                    val totalDecoded = min(decoded.left.size, decoded.right.size)
+                    val windowLen = min(totalDecoded, decoded.sampleRate * 60)
+                    val startOffset = ((totalDecoded - windowLen) / 2).coerceAtLeast(0)
+                    val monoMix = FloatArray(windowLen) { i ->
+                        0.5f * (decoded.left[startOffset + i] + decoded.right[startOffset + i])
+                    }
+                    val detectedBpm = runCatching {
+                        NativeEngine.analyzeBpm(monoMix, decoded.sampleRate)
+                    }.getOrDefault(0f)
+                    val detectedKey = runCatching {
+                        NativeEngine.analyzeKey(monoMix, decoded.sampleRate)
+                    }.getOrDefault("N/A")
+                    val decodedDurationSec = decoded.durationSec.takeIf { it > 0 }
+                        ?: if (batchIdx == 0) initialDurationSec else null
+                    ServiceStatusBus.setAnalysis(
+                        detectedBpm,
+                        detectedKey,
+                        decoded.sourceFormatLabel,
+                        decodedDurationSec
+                    )
+                    lastBpm = detectedBpm
+                    lastKey = detectedKey
+
+                    val separated = MdxVocalSeparator.separate(
+                        context = this@AcapellaForegroundService,
+                        modelPath = resolvedModelPath,
+                        audio = decoded,
+                        intraThreads = intraThreads,
+                        overlapMargin = overlapMargin,
+                        turbo2x = turbo2x,
+                        useNnapi = useNnapi,
+                        params = MdxParams.forModelPath(resolvedModelPath),
+                        isCancelled = { cancelRequested.get() },
+                        onProgress = { pct, status, liveThermal, liveTempC, speedRt, _, remSec ->
+                            val overallPct = mapBatchPct(pct)
+                            val overallRem = if (batchTotal > 1) {
+                                val doneFraction = ((batchIdx * 100) + pct).coerceAtLeast(1)
+                                val elapsed = totalElapsedSec()
+                                ((elapsed.toDouble() * ((batchTotal * 100) - doneFraction)) / doneFraction.toDouble())
+                                    .toInt().coerceAtLeast(remSec)
+                            } else {
+                                remSec
+                            }
+                            ServiceStatusBus.setProgress(
+                                pct = overallPct,
+                                status = "$batchPrefix$status",
+                                thermalLabel = liveThermal,
+                                tempC = liveTempC,
+                                speedRt = speedRt,
+                                batchIndex = batchIdx,
+                                batchTotal = batchTotal,
+                                elapsedSec = totalElapsedSec(),
+                                remainingSec = overallRem
+                            )
+                            updateNotification("$batchPrefix$status", overallPct, indeterminate = false)
+                        }
+                    )
+                    if (cancelRequested.get()) {
+                        ServiceStatusBus.setCancelled()
+                        return@launch
+                    }
+                    if (separated == null) {
+                        ServiceStatusBus.setError("${batchPrefix}INFÉRENCE MDX-NET ÉCHOUÉE")
+                        return@launch
+                    }
+
+                    // Export both Vocals and Instrumental at the EXACT original format
+                    val targetSampleRate = decoded.sourceSampleRate.coerceIn(8000, 192000)
+                    val primaryBits = if (decoded.sourceBitDepth >= 24) 24 else 16
+                    val khzTag = if (targetSampleRate % 1000 == 0) {
+                        "${targetSampleRate / 1000}k"
+                    } else {
+                        String.format(Locale.US, "%.1fk", targetSampleRate / 1000.0)
+                    }
+
+                    val safeBase = sanitizeBaseName(itemName)
+                    val bpmTag = if (includeTagsInName && detectedBpm > 0f) "_${detectedBpm.roundToInt()}bpm" else ""
+                    val keyTag = if (includeTagsInName && detectedKey.isNotBlank() && detectedKey != "N/A") {
+                        val camelot = CamelotWheel.codeFor(detectedKey)?.let { "_$it" }.orEmpty()
+                        "_" + detectedKey.replace("#", "s") + camelot
+                    } else {
+                        ""
+                    }
+
+                    val vocalsName = "${safeBase}${bpmTag}${keyTag}_vocals_${primaryBits}b${khzTag}.wav"
+                    val instName = "${safeBase}${bpmTag}${keyTag}_instrumental_${primaryBits}b${khzTag}.wav"
+
+                    val tmpVocals = File(workDir, "$vocalsName.tmp")
+                    val stagedVocals = File(workDir, vocalsName)
+                    val tmpInst = File(workDir, "$instName.tmp")
+                    val stagedInst = File(workDir, instName)
+                    tempFiles += listOf(tmpVocals, stagedVocals, tmpInst, stagedInst)
+
+                    ServiceStatusBus.setProgress(
+                        pct = mapBatchPct(93),
+                        status = "${batchPrefix}EXPORT VOIX ${decoded.sourceFormatLabel}…",
+                        batchIndex = batchIdx,
+                        batchTotal = batchTotal,
+                        elapsedSec = totalElapsedSec(),
+                        remainingSec = 2
+                    )
+                    updateNotification("${batchPrefix}EXPORT VOIX ${decoded.sourceFormatLabel}…", mapBatchPct(93), indeterminate = true)
+
+                    val vocalsOk = NativeEngine.postProcessAndExportWav(
+                        left = separated.left,
+                        right = separated.right,
+                        inputSampleRate = separated.sampleRate,
+                        targetSampleRate = targetSampleRate,
+                        primaryBits = primaryBits,
+                        hp80Hz = hp80Hz,
+                        softLimit = softLimit,
+                        vocalGate = vocalGate,
+                        normalizePeak = normalizePeak,
+                        outPathPrimary = tmpVocals.absolutePath,
+                        outPathSecondary24 = null
+                    )
+                    if (cancelRequested.get()) {
+                        ServiceStatusBus.setCancelled()
+                        return@launch
+                    }
+                    if (!vocalsOk || tmpVocals.length() <= 44L) {
+                        ServiceStatusBus.setError("${batchPrefix}ÉCHEC EXPORT VOIX")
+                        return@launch
+                    }
+                    if (stagedVocals.exists()) stagedVocals.delete()
+                    if (!tmpVocals.renameTo(stagedVocals)) {
+                        tmpVocals.copyTo(stagedVocals, overwrite = true)
+                        tmpVocals.delete()
+                    }
+
+                    ServiceStatusBus.setProgress(
+                        pct = mapBatchPct(96),
+                        status = "${batchPrefix}EXPORT INSTRUMENTAL ${decoded.sourceFormatLabel}…",
+                        batchIndex = batchIdx,
+                        batchTotal = batchTotal,
+                        elapsedSec = totalElapsedSec(),
+                        remainingSec = 1
+                    )
+                    updateNotification("${batchPrefix}EXPORT INSTRUMENTAL…", mapBatchPct(96), indeterminate = true)
+
+                    // Preserve low-end/kick on the instrumental stem (hp80Hz = false)
+                    val instOk = NativeEngine.postProcessAndExportWav(
+                        left = separated.instLeft,
+                        right = separated.instRight,
+                        inputSampleRate = separated.sampleRate,
+                        targetSampleRate = targetSampleRate,
+                        primaryBits = primaryBits,
+                        hp80Hz = false,
+                        softLimit = softLimit,
+                        vocalGate = false,
+                        normalizePeak = normalizePeak,
+                        outPathPrimary = tmpInst.absolutePath,
+                        outPathSecondary24 = null
+                    )
+                    if (cancelRequested.get()) {
+                        ServiceStatusBus.setCancelled()
+                        return@launch
+                    }
+                    val hasInst = instOk && tmpInst.length() > 44L
+                    if (hasInst) {
+                        if (stagedInst.exists()) stagedInst.delete()
+                        if (!tmpInst.renameTo(stagedInst)) {
+                            tmpInst.copyTo(stagedInst, overwrite = true)
+                            tmpInst.delete()
+                        }
+                    }
+
+                    val savedVocalsUri: Uri?
+                    val savedInstUri: Uri?
+                    val savedLabel: String
+                    if (outputTreeUriStr.isNotBlank()) {
+                        val treeUri = Uri.parse(outputTreeUriStr)
+                        savedVocalsUri = MediaStoreExporter.publishWavToTree(
                             context = this@AcapellaForegroundService,
                             treeUri = treeUri,
-                            sourceWav = stagedInst
+                            sourceWav = stagedVocals
                         )
+                        savedInstUri = if (hasInst) {
+                            MediaStoreExporter.publishWavToTree(
+                                context = this@AcapellaForegroundService,
+                                treeUri = treeUri,
+                                sourceWav = stagedInst
+                            )
+                        } else {
+                            null
+                        }
+                        savedLabel = outputTreeLabel.ifBlank { "DOSSIER CHOISI" }
                     } else {
-                        null
+                        savedVocalsUri = MediaStoreExporter.publishWav(this@AcapellaForegroundService, stagedVocals)
+                        savedInstUri = if (hasInst) {
+                            MediaStoreExporter.publishWav(this@AcapellaForegroundService, stagedInst)
+                        } else {
+                            null
+                        }
+                        savedLabel = "Music/VoxSplit"
                     }
-                    savedLabel = outputTreeLabel.ifBlank { "DOSSIER CHOISI" }
+
+                    if (savedVocalsUri == null) {
+                        ServiceStatusBus.setError("${batchPrefix}SAUVEGARDE IMPOSSIBLE")
+                        return@launch
+                    }
+
+                    lastSavedVocalsUri = savedVocalsUri
+                    lastSavedInstUri = savedInstUri
+                    lastVocalsName = queryCreatedDisplayName(savedVocalsUri) ?: vocalsName
+                    lastInstName = savedInstUri?.let { queryCreatedDisplayName(it) ?: instName }
+                    lastSavedLabel = savedLabel
+                    completedCount++
+
+                    // Free per-item staged WAVs immediately during batch processing
+                    listOf(tmpVocals, stagedVocals, tmpInst, stagedInst).forEach {
+                        runCatching { if (it.exists()) it.delete() }
+                    }
+                }
+
+                val summaryName = if (completedCount > 1) {
+                    "$completedCount FICHIERS ($lastVocalsName)"
                 } else {
-                    savedVocalsUri = MediaStoreExporter.publishWav(this@AcapellaForegroundService, stagedVocals)
-                    savedInstUri = if (hasInst) {
-                        MediaStoreExporter.publishWav(this@AcapellaForegroundService, stagedInst)
-                    } else {
-                        null
-                    }
-                    savedLabel = "Music/VoxSplit"
+                    lastVocalsName
                 }
-
-                if (savedVocalsUri == null) {
-                    ServiceStatusBus.setError("SAUVEGARDE IMPOSSIBLE")
-                    return@launch
-                }
-
-                val actualVocalsName = queryCreatedDisplayName(savedVocalsUri) ?: vocalsName
-                val actualInstName = savedInstUri?.let { queryCreatedDisplayName(it) ?: instName }
                 ServiceStatusBus.setCompleted(
-                    outputName = actualVocalsName,
-                    outputUri = savedVocalsUri,
-                    instName = actualInstName,
-                    instUri = savedInstUri,
-                    savedLocationLabel = savedLabel,
+                    outputName = summaryName,
+                    outputUri = lastSavedVocalsUri,
+                    instName = lastInstName,
+                    instUri = lastSavedInstUri,
+                    savedLocationLabel = lastSavedLabel,
                     elapsedSec = totalElapsedSec(),
-                    bpm = detectedBpm,
-                    key = detectedKey
+                    bpm = lastBpm,
+                    key = lastKey
                 )
             } catch (_: OutOfMemoryError) {
                 ServiceStatusBus.setError("MÉMOIRE INSUFFISANTE (FICHIER TROP LONG)")
@@ -478,10 +575,18 @@ class AcapellaForegroundService : Service() {
         const val ACTION_STOP = "com.dedanche.acapella.ACTION_STOP"
         const val EXTRA_INTRA_THREADS = "intra_threads"
         const val EXTRA_OVERLAP_MODE = "overlap_mode"
+        const val EXTRA_TURBO_2X = "turbo_2x"
+        const val EXTRA_USE_NNAPI = "use_nnapi"
+        const val EXTRA_SOFT_LIMIT = "soft_limit"
+        const val EXTRA_VOCAL_GATE = "vocal_gate"
+        const val EXTRA_NORMALIZE_PEAK = "normalize_peak"
+        const val EXTRA_INCLUDE_TAGS = "include_tags"
         const val EXTRA_HP_80HZ = "hp_80hz"
         const val EXTRA_MODEL_PATH = "model_path"
         const val EXTRA_INPUT_URI = "input_uri"
         const val EXTRA_AUDIO_NAME = "audio_name"
+        const val EXTRA_INPUT_URIS = "input_uris"
+        const val EXTRA_AUDIO_NAMES = "audio_names"
         const val EXTRA_AUDIO_DURATION_SEC = "audio_duration_sec"
         const val EXTRA_OUTPUT_TREE_URI = "output_tree_uri"
         const val EXTRA_OUTPUT_TREE_LABEL = "output_tree_label"

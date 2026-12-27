@@ -12,9 +12,13 @@ data class ServiceRunState(
     val isError: Boolean = false,
     val isCancelled: Boolean = false,
     val progressPct: Int = 0,
-    val statusText: String = "PRET (6T / BAL / XNNPACK)",
+    val statusText: String = "PRET (8T / BAL / XNNPACK)",
     val activeAudioName: String? = null,
     val liveThermalLabel: String? = null,
+    val liveTempC: Float? = null,
+    val speedRt: Float? = null,
+    val batchIndex: Int = 0,
+    val batchTotal: Int = 1,
     val jobStartElapsedMs: Long? = null,
     val remainingUpdatedAtMs: Long? = null,
     val elapsedSec: Int? = null,
@@ -37,13 +41,19 @@ object ServiceStatusBus {
     fun resetIdle() {
         val cur = _state.value
         if (cur.isRunning || cur.isCancelling) return
-        _state.value = ServiceRunState(liveThermalLabel = cur.liveThermalLabel)
+        _state.value = ServiceRunState(
+            liveThermalLabel = cur.liveThermalLabel,
+            liveTempC = cur.liveTempC
+        )
     }
 
     fun setStarting(
         status: String = "DÉMARRAGE…",
         audioName: String? = null,
         thermalLabel: String? = null,
+        tempC: Float? = null,
+        batchIndex: Int = 0,
+        batchTotal: Int = 1,
         sourceDurationSec: Int? = null
     ) {
         _state.value = ServiceRunState(
@@ -55,6 +65,9 @@ object ServiceStatusBus {
             statusText = status,
             activeAudioName = audioName,
             liveThermalLabel = thermalLabel,
+            liveTempC = tempC,
+            batchIndex = batchIndex,
+            batchTotal = batchTotal.coerceAtLeast(1),
             jobStartElapsedMs = SystemClock.elapsedRealtime(),
             remainingUpdatedAtMs = null,
             elapsedSec = 0,
@@ -78,6 +91,27 @@ object ServiceStatusBus {
         )
     }
 
+    fun setQuickAnalysis(
+        audioName: String?,
+        bpm: Float,
+        key: String,
+        sourceFormatLabel: String? = null,
+        sourceDurationSec: Int? = null
+    ) {
+        val cur = _state.value
+        if (cur.isRunning || cur.isCancelling) return
+        _state.value = cur.copy(
+            isError = false,
+            isCancelled = false,
+            statusText = "ANALYSE TERMINÉE",
+            activeAudioName = audioName ?: cur.activeAudioName,
+            detectedBpm = bpm.takeIf { it > 0f },
+            detectedKey = key.takeIf { it.isNotBlank() && it != "N/A" },
+            sourceFormatLabel = sourceFormatLabel ?: cur.sourceFormatLabel,
+            sourceDurationSec = sourceDurationSec?.takeIf { it > 0 } ?: cur.sourceDurationSec
+        )
+    }
+
     fun setCancelling() {
         val cur = _state.value
         if (!cur.isRunning) return
@@ -88,6 +122,10 @@ object ServiceStatusBus {
         pct: Int,
         status: String,
         thermalLabel: String? = null,
+        tempC: Float? = null,
+        speedRt: Float? = null,
+        batchIndex: Int? = null,
+        batchTotal: Int? = null,
         elapsedSec: Int? = null,
         remainingSec: Int? = null
     ) {
@@ -99,6 +137,10 @@ object ServiceStatusBus {
             progressPct = pct.coerceIn(0, 100),
             statusText = status,
             liveThermalLabel = thermalLabel ?: cur.liveThermalLabel,
+            liveTempC = tempC ?: cur.liveTempC,
+            speedRt = speedRt ?: cur.speedRt,
+            batchIndex = batchIndex ?: cur.batchIndex,
+            batchTotal = (batchTotal ?: cur.batchTotal).coerceAtLeast(1),
             jobStartElapsedMs = cur.jobStartElapsedMs ?: SystemClock.elapsedRealtime(),
             remainingUpdatedAtMs = if (remainingSec != null) SystemClock.elapsedRealtime() else cur.remainingUpdatedAtMs,
             elapsedSec = elapsedSec ?: cur.elapsedSec,
@@ -130,6 +172,9 @@ object ServiceStatusBus {
             statusText = "ENREGISTRÉ : $outputName$instSuffix$locSuffix",
             activeAudioName = cur.activeAudioName,
             liveThermalLabel = cur.liveThermalLabel,
+            liveTempC = cur.liveTempC,
+            batchIndex = cur.batchIndex,
+            batchTotal = cur.batchTotal,
             elapsedSec = elapsedSec ?: cur.elapsedSec,
             remainingSec = 0,
             lastOutputName = outputName,
@@ -155,6 +200,9 @@ object ServiceStatusBus {
             statusText = "ANNULÉ",
             activeAudioName = cur.activeAudioName,
             liveThermalLabel = cur.liveThermalLabel,
+            liveTempC = cur.liveTempC,
+            batchIndex = cur.batchIndex,
+            batchTotal = cur.batchTotal,
             elapsedSec = cur.elapsedSec,
             remainingSec = null,
             detectedBpm = cur.detectedBpm,
@@ -175,6 +223,9 @@ object ServiceStatusBus {
             statusText = "ERREUR : $reason",
             activeAudioName = cur.activeAudioName,
             liveThermalLabel = cur.liveThermalLabel,
+            liveTempC = cur.liveTempC,
+            batchIndex = cur.batchIndex,
+            batchTotal = cur.batchTotal,
             elapsedSec = cur.elapsedSec,
             remainingSec = null,
             lastOutputName = cur.lastOutputName,

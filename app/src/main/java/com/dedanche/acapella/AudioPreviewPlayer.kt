@@ -16,6 +16,7 @@ class AudioPreviewPlayer {
     fun playUriAsync(
         context: Context,
         uri: Uri,
+        seekToMs: Int = 0,
         onPrepared: () -> Unit,
         onStopped: () -> Unit
     ): Boolean {
@@ -42,6 +43,10 @@ class AudioPreviewPlayer {
                     return@setOnPreparedListener
                 }
                 runCatching {
+                    if (seekToMs > 0) {
+                        val maxSeek = (playerInstance.duration - 100).coerceAtLeast(0)
+                        playerInstance.seekTo(seekToMs.coerceIn(0, maxSeek))
+                    }
                     playerInstance.start()
                     onPrepared()
                 }.onFailure {
@@ -79,6 +84,25 @@ class AudioPreviewPlayer {
 
     fun isPlaying(): Boolean = synchronized(lock) {
         activeSessionId != 0L && runCatching { player?.isPlaying == true }.getOrDefault(false)
+    }
+
+    fun currentPositionMs(): Int = synchronized(lock) {
+        if (activeSessionId == 0L) 0 else runCatching { player?.currentPosition ?: 0 }.getOrDefault(0)
+    }
+
+    fun durationMs(): Int = synchronized(lock) {
+        if (activeSessionId == 0L) 0 else runCatching { player?.duration ?: 0 }.getOrDefault(0)
+    }
+
+    fun seekTo(positionMs: Int) {
+        synchronized(lock) {
+            if (activeSessionId == 0L) return
+            val mp = player ?: return
+            runCatching {
+                val maxSeek = (mp.duration - 100).coerceAtLeast(0)
+                mp.seekTo(positionMs.coerceIn(0, maxSeek))
+            }
+        }
     }
 
     private fun releaseIfCurrent(expectedSessionId: Long): Boolean {

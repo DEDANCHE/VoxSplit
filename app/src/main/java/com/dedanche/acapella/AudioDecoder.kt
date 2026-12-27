@@ -12,6 +12,13 @@ import java.nio.ByteOrder
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+data class MonoAnalysisAudio(
+    val mono: FloatArray,
+    val sampleRate: Int,
+    val sourceFormatLabel: String,
+    val durationSec: Int?
+)
+
 data class DecodedStereoAudio(
     val left: FloatArray,
     val right: FloatArray,
@@ -140,6 +147,225 @@ object AudioDecoder {
             }
         }
         return false
+    }
+
+    fun decodeMonoForAnalysis(
+        context: Context,
+        uri: Uri,
+        maxSeconds: Int = 60
+    ): MonoAnalysisAudio? {
+        val headerBitDepth = probeHeaderBitDepth(context, uri)
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(context, uri, null)
+            var trackIndex = -1
+            var inputFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    inputFormat = fmt
+                    break
+                }
+            }
+            if (trackIndex < 0 || inputFormat == null) return null
+
+            extractor.selectTrack(trackIndex)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            val durationUs = if (inputFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                inputFormat.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                0L
+            }
+            val durationSec = if (durationUs > 0L) {
+                ((durationUs + 500_000L) / 1_000_000L).toInt().coerceAtLeast(1)
+            } else {
+                null
+            }
+
+            if (durationUs > maxSeconds.toLong() * 1_000_000L) {
+                extractor.seekTo(durationUs / 4L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            }
+
+            var srcSampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                TARGET_SAMPLE_RATE
+            }
+            var srcChannels = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            } else {
+                2
+            }
+            var pcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                inputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)
+            ) {
+                inputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+            var detectedHighBitDepth = isHighBitDepthEncoding(pcmEncoding)
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(inputFormat, null, null, 0)
+            codec.start()
+
+            val targetMaxFrames = srcSampleRate * maxSeconds
+            val chunks = ArrayList<FloatArray>()
+            var totalFrames = 0
+            var inputDone = false
+            var outputDone = false
+            val info = MediaCodec.BufferInfo()
+
+            while (!outputDone && totalFrames < targetMaxFrames) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(TIMEOUT_US)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, sampleSize, extractor.sampleTime, 0
+                                )
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, TIMEOUT_US)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = codec.outputFormat
+                        if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            srcSampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            srcChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                            fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                        ) {
+                            pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            if (isHighBitDepthEncoding(pcmEncoding)) {
+                                detectedHighBitDepth = true
+                            }
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            outBuf.order(ByteOrder.LITTLE_ENDIAN)
+
+                            val monoChunk: FloatArray = when {
+                                pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> {
+                                    val frames = (info.size / 4) / srcChannels
+                                    val fb = outBuf.asFloatBuffer()
+                                    FloatArray(frames) { f ->
+                                        val base = f * srcChannels
+                                        val lv = fb.get(base)
+                                        val rv = if (srcChannels > 1) fb.get(base + 1) else lv
+                                        0.5f * (lv + rv)
+                                    }
+                                }
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                    pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                                    val bytesPerFrame = 3 * srcChannels
+                                    val frames = if (bytesPerFrame > 0) info.size / bytesPerFrame else 0
+                                    val basePos = outBuf.position()
+                                    FloatArray(frames) { f ->
+                                        val pL = basePos + f * bytesPerFrame
+                                        val sL = (outBuf.get(pL + 2).toInt() shl 16) or
+                                            ((outBuf.get(pL + 1).toInt() and 0xFF) shl 8) or
+                                            (outBuf.get(pL).toInt() and 0xFF)
+                                        val lv = sL / 8388608f
+                                        val rv = if (srcChannels > 1) {
+                                            val pR = pL + 3
+                                            val sR = (outBuf.get(pR + 2).toInt() shl 16) or
+                                                ((outBuf.get(pR + 1).toInt() and 0xFF) shl 8) or
+                                                (outBuf.get(pR).toInt() and 0xFF)
+                                            sR / 8388608f
+                                        } else {
+                                            lv
+                                        }
+                                        0.5f * (lv + rv)
+                                    }
+                                }
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                    pcmEncoding == AudioFormat.ENCODING_PCM_32BIT -> {
+                                    val frames = (info.size / 4) / srcChannels
+                                    val ib = outBuf.asIntBuffer()
+                                    FloatArray(frames) { f ->
+                                        val base = f * srcChannels
+                                        val lv = ib.get(base) / 2147483648f
+                                        val rv = if (srcChannels > 1) ib.get(base + 1) / 2147483648f else lv
+                                        0.5f * (lv + rv)
+                                    }
+                                }
+                                else -> {
+                                    val frames = (info.size / 2) / srcChannels
+                                    val sb = outBuf.asShortBuffer()
+                                    FloatArray(frames) { f ->
+                                        val base = f * srcChannels
+                                        val lv = sb.get(base) / 32768f
+                                        val rv = if (srcChannels > 1) sb.get(base + 1) / 32768f else lv
+                                        0.5f * (lv + rv)
+                                    }
+                                }
+                            }
+                            if (monoChunk.isNotEmpty()) {
+                                chunks += monoChunk
+                                totalFrames += monoChunk.size
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (totalFrames == 0) return null
+            val outLen = min(totalFrames, srcSampleRate * maxSeconds)
+            val mono = FloatArray(outLen)
+            var offset = 0
+            for (c in chunks) {
+                if (offset >= outLen) break
+                val copyLen = min(c.size, outLen - offset)
+                System.arraycopy(c, 0, mono, offset, copyLen)
+                offset += copyLen
+            }
+            val sr = if (srcSampleRate > 0) srcSampleRate else TARGET_SAMPLE_RATE
+            val bits = headerBitDepth ?: if (detectedHighBitDepth) 24 else 16
+            val khz = if (sr % 1000 == 0) {
+                "${sr / 1000}"
+            } else {
+                String.format(java.util.Locale.US, "%.1f", sr / 1000.0)
+            }
+            return MonoAnalysisAudio(
+                mono = mono,
+                sampleRate = sr,
+                sourceFormatLabel = "${bits}B / ${khz}KHZ",
+                durationSec = durationSec
+            )
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
     }
 
     fun decodeToStereo44k(

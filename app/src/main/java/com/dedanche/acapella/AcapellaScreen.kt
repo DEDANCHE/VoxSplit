@@ -18,10 +18,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,20 +44,32 @@ enum class ActivePreview { NONE, VOCALS, INSTRUMENTAL }
 
 data class AcapellaUiState(
     val hp80Hz: Boolean = true,
-    val intraThreads: Int = 6,
+    val intraThreads: Int = 8,
     val overlapMode: Int = 1,
+    val turbo2x: Boolean = true,
+    val useNnapi: Boolean = false,
+    val softLimit: Boolean = true,
+    val vocalGate: Boolean = false,
+    val normalizePeak: Boolean = false,
+    val includeTagsInName: Boolean = true,
     val isRunning: Boolean = false,
     val isCancelling: Boolean = false,
     val isError: Boolean = false,
     val progressPct: Int = 0,
-    val statusText: String = "PRET (6T / BAL / XNNPACK)",
+    val statusText: String = "PRET (8T / BAL / XNNPACK)",
     val cpuSummary: String = "",
     val thermalLabel: String = "NOMINAL",
+    val tempC: Float? = null,
+    val speedRt: Float? = null,
+    val batchIndex: Int = 0,
+    val batchTotal: Int = 1,
     val jobStartElapsedMs: Long? = null,
     val remainingUpdatedAtMs: Long? = null,
     val elapsedSec: Int? = null,
     val remainingSec: Int? = null,
     val selectedAudioName: String? = null,
+    val selectedAudioCount: Int = 0,
+    val isQuickAnalyzing: Boolean = false,
     val selectedOutputLabel: String? = null,
     val hasOutputFolder: Boolean = false,
     val selectedModelName: String? = null,
@@ -73,14 +88,23 @@ fun AcapellaScreen(
     state: AcapellaUiState,
     onOpenAbout: () -> Unit = {},
     onPickAudio: () -> Unit = {},
+    onQuickAnalyze: () -> Unit = {},
     onPickOutputFolder: () -> Unit = {},
     onOpenOutputFolder: () -> Unit = {},
     onPickModel: () -> Unit = {},
     onSelectThreads: (Int) -> Unit = {},
     onSelectOverlap: (Int) -> Unit = {},
     onToggleHp80Hz: () -> Unit = {},
+    onToggleTurbo2x: () -> Unit = {},
+    onToggleNnapi: () -> Unit = {},
+    onToggleSoftLimit: () -> Unit = {},
+    onToggleVocalGate: () -> Unit = {},
+    onToggleNormalizePeak: () -> Unit = {},
+    onToggleIncludeTags: () -> Unit = {},
     onTogglePreviewVox: () -> Unit = {},
     onTogglePreviewInst: () -> Unit = {},
+    onSeekPreview: (Int) -> Unit = {},
+    getPreviewProgress: () -> Pair<Int, Int> = { 0 to 0 },
     onShareVox: () -> Unit = {},
     onShareInst: () -> Unit = {},
     onStopSplit: () -> Unit = {},
@@ -120,7 +144,7 @@ fun AcapellaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VOXSPLIT P8P // v1.0.11",
+                text = "VOXSPLIT P8P // v1.0.12",
                 color = fg,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -147,8 +171,15 @@ fun AcapellaScreen(
                     append(state.cpuSummary)
                     append(" | ")
                 }
+                state.tempC?.let {
+                    append(String.format(java.util.Locale.US, "%.1f°C", it))
+                    append(" | ")
+                }
                 append("THERM: ")
                 append(state.thermalLabel)
+                if (state.batchTotal > 1 && state.isRunning) {
+                    append(" | LOT ${state.batchIndex + 1}/${state.batchTotal}")
+                }
             },
             color = thermalColor,
             fontFamily = FontFamily.Monospace,
@@ -200,6 +231,15 @@ fun AcapellaScreen(
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp
                     )
+                    state.speedRt?.takeIf { it > 0f }?.let { rt ->
+                        Text(
+                            text = String.format(java.util.Locale.US, "%.1f× RT", rt),
+                            color = fg.copy(alpha = 0.9f),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp
+                        )
+                    }
                     Text(
                         text = "RESTANT : $remText",
                         color = fg.copy(alpha = 0.85f),
@@ -225,7 +265,10 @@ fun AcapellaScreen(
                     if (!state.sourceFormatLabel.isNullOrBlank()) add("SRC: ${state.sourceFormatLabel}")
                     state.sourceDurationSec?.takeIf { it > 0 }?.let { add("DUR: ${formatDuration(it)}") }
                     state.detectedBpm?.takeIf { it > 0f }?.let { add("${it.roundToInt()} BPM") }
-                    state.detectedKey?.takeIf { it.isNotBlank() && it != "N/A" }?.let { add("KEY: $it") }
+                    state.detectedKey?.takeIf { it.isNotBlank() && it != "N/A" }?.let { k ->
+                        val formatted = CamelotWheel.formatBadge(k) ?: k
+                        add("KEY: $formatted")
+                    }
                 }.joinToString("  |  ")
                 Text(
                     text = badge,
@@ -240,13 +283,34 @@ fun AcapellaScreen(
         SectionLabel("SOURCE & SORTIE (VOIX + INST / FORMAT ORIGINAL)", fg)
         PickerRow(
             prefix = "AUDIO",
-            value = state.selectedAudioName ?: "CHOISIR FICHIER AUDIO",
+            value = state.selectedAudioName ?: "CHOISIR 1 OU + FICHIERS AUDIO",
             selected = state.selectedAudioName != null,
             enabled = !state.isRunning,
             fg = fg,
-            trailingTag = state.sourceDurationSec?.takeIf { it > 0 }?.let { formatDuration(it) },
+            trailingTag = when {
+                state.selectedAudioCount > 1 -> "${state.selectedAudioCount} FICH."
+                else -> state.sourceDurationSec?.takeIf { it > 0 }?.let { formatDuration(it) }
+            },
             onClick = onPickAudio
         )
+        if (state.selectedAudioCount >= 1 && !state.isRunning) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, if (state.isQuickAnalyzing) Color.DarkGray else fg, RoundedCornerShape(2.dp))
+                    .clickable(enabled = !state.isQuickAnalyzing, onClick = onQuickAnalyze)
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (state.isQuickAnalyzing) "ANALYSE BPM / KEY…" else "ANALYSER BPM / KEY",
+                    color = if (state.isQuickAnalyzing) Color.DarkGray else fg,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp
+                )
+            }
+        }
         PickerRow(
             prefix = "DOSSIER",
             value = state.selectedOutputLabel ?: "CHOISIR DOSSIER DE SORTIE",
@@ -269,7 +333,7 @@ fun AcapellaScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf(4, 5, 6, 8).forEach { threads ->
+            listOf(4, 6, 8, 9).forEach { threads ->
                 ChipButton(
                     label = "${threads}T",
                     selected = state.intraThreads == threads,
@@ -298,13 +362,71 @@ fun AcapellaScreen(
             }
         }
 
-        SectionLabel("FILTRE VOIX", fg)
+        SectionLabel("OPTIONS", fg)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ChipButton(
+                label = if (state.hp80Hz) "HP 80HZ" else "HP OFF",
+                selected = state.hp80Hz,
+                enabled = !state.isRunning,
+                fg = fg,
+                onClick = onToggleHp80Hz,
+                modifier = Modifier.weight(1f)
+            )
+            ChipButton(
+                label = if (state.turbo2x) "TURBO 2×" else "1×",
+                selected = state.turbo2x,
+                enabled = !state.isRunning,
+                fg = fg,
+                onClick = onToggleTurbo2x,
+                modifier = Modifier.weight(1f)
+            )
+            ChipButton(
+                label = if (state.useNnapi) "NNAPI : ON" else "NNAPI",
+                selected = state.useNnapi,
+                enabled = !state.isRunning,
+                fg = fg,
+                onClick = onToggleNnapi,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ChipButton(
+                label = if (state.softLimit) "LIMITER" else "LIM OFF",
+                selected = state.softLimit,
+                enabled = !state.isRunning,
+                fg = fg,
+                onClick = onToggleSoftLimit,
+                modifier = Modifier.weight(1f)
+            )
+            ChipButton(
+                label = if (state.vocalGate) "GATE -45dB" else "GATE OFF",
+                selected = state.vocalGate,
+                enabled = !state.isRunning,
+                fg = fg,
+                onClick = onToggleVocalGate,
+                modifier = Modifier.weight(1f)
+            )
+            ChipButton(
+                label = if (state.normalizePeak) "NORM -1dB" else "NORM OFF",
+                selected = state.normalizePeak,
+                enabled = !state.isRunning,
+                fg = fg,
+                onClick = onToggleNormalizePeak,
+                modifier = Modifier.weight(1f)
+            )
+        }
         ChipButton(
-            label = if (state.hp80Hz) "HP 80HZ : ON (VOIX)" else "HP 80HZ : OFF",
-            selected = state.hp80Hz,
+            label = if (state.includeTagsInName) "TAGS NOM (BPM/KEY/CAMELOT) : ON" else "TAGS NOM : OFF",
+            selected = state.includeTagsInName,
             enabled = !state.isRunning,
             fg = fg,
-            onClick = onToggleHp80Hz,
+            onClick = onToggleIncludeTags,
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -399,6 +521,62 @@ fun AcapellaScreen(
                     onClick = onTogglePreviewInst,
                     modifier = Modifier.weight(1f)
                 )
+            }
+            if (state.activePreview != ActivePreview.NONE && !state.isPreviewPreparing) {
+                var posMs by remember { mutableIntStateOf(0) }
+                var durMs by remember { mutableIntStateOf(0) }
+                LaunchedEffect(state.activePreview) {
+                    while (true) {
+                        val (p, d) = getPreviewProgress()
+                        posMs = p.coerceAtLeast(0)
+                        durMs = d.coerceAtLeast(0)
+                        delay(250L)
+                    }
+                }
+                val safeDur = durMs.coerceAtLeast(1)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Slider(
+                        value = (posMs.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f),
+                        onValueChange = { frac ->
+                            val target = (frac * safeDur).toInt()
+                            posMs = target
+                            onSeekPreview(target)
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = fg,
+                            activeTrackColor = fg,
+                            inactiveTrackColor = Color.DarkGray
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = formatDuration(posMs / 1000),
+                            color = fg.copy(alpha = 0.8f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                        Text(
+                            text = if (state.activePreview == ActivePreview.VOCALS) "A/B : VOIX" else "A/B : INST",
+                            color = fg.copy(alpha = 0.7f),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        )
+                        Text(
+                            text = formatDuration(durMs / 1000),
+                            color = fg.copy(alpha = 0.8f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
